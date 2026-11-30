@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+# dsh-gateway —— guard 入口：接受 "<action> [--lines N]" 或 "cap <capability> <arg>"。
+# authorized_keys: command="/opt/dsh/bin/dsh-gateway <project>",restrict,no-pty ...
+import os
+import re
+import sys
+
+PROJ_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
+CMD_RE = re.compile(r"^([a-z][a-z0-9_-]{0,31})(?:\s+--lines\s+([0-9]{1,4}))?\s*$")
+CAP_RE = re.compile(r"^cap\s+([a-z][a-z0-9_]{0,31})\s+([A-Za-z0-9._-]{1,64})$")
+
+
+def die(msg, code=64):
+    sys.stderr.write("dsh-gateway: " + msg + "\n")
+    sys.exit(code)
+
+
+def main():
+    if len(sys.argv) < 2:
+        die("missing project argument")
+    project = sys.argv[1]
+    if not PROJ_RE.match(project):
+        die("invalid project id")
+
+    raw = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
+    if not raw:
+        die("no command requested")
+    if "\n" in raw or "\r" in raw or len(raw) > 200:
+        die("invalid command")
+
+    sudo = "/usr/bin/sudo" if os.path.exists("/usr/bin/sudo") else "/bin/sudo"
+    if not os.path.exists(sudo):
+        die("sudo not found", 69)
+
+    argv = None
+    m = CAP_RE.match(raw)
+    if m:
+        argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", "--cap", project, m.group(1), m.group(2)]
+    else:
+        m2 = CMD_RE.match(raw)
+        if not m2:
+            die("invalid command syntax")
+        action, lines = m2.group(1), m2.group(2)
+        argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", project, action]
+        if lines:
+            argv += ["--lines", lines]
+
+    os.environ.pop("SSH_ORIGINAL_COMMAND", None)
+    os.execv(sudo, argv)
+
+
+if __name__ == "__main__":
+    main()

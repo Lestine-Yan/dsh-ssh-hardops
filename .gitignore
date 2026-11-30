@@ -1,0 +1,27 @@
+# --- dependencies ---
+node_modules/
+
+# --- build / pack artifacts ---
+*.tgz
+dist/
+coverage/
+
+# --- local temp (harness / probes / approval state) ---
+.dsh/temp/*
+!.dsh/temp/.gitkeep
+.tmp-dsh/
+*.log
+npm-debug.log*
+
+# --- secrets / local state ---
+.env
+.env.*
+*.pem
+*.key
+profiles.json
+
+# --- editors / OS ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

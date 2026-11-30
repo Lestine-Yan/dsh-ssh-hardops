@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+# dsh-run —— 特权动作守卫：校验 manifest / 脚本哈希 / 切服务用户 / 审计。
+# 安装位置：/opt/dsh/bin/dsh-run  (root:root 0755)
+# 调用：sudo -n /opt/dsh/bin/dsh-run <project> <action> [--lines N]
+# 输出：stdout 一行 JSON（插件解析），退出码透传脚本结果。
+import hashlib
+import json
+import os
+import pwd
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+BASE = "/opt/dsh/projects"
+LOG_DIR = "/var/log/dsh"
+PROJ_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
+ACTION_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+MAX_OUT = 256 * 1024
+REDACT = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED-PRIVATE-KEY]"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{16,}"), r"\1[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"), "[REDACTED-KEY]"),
+    (re.compile(r"(?i)(password|passwd|secret|token)\s*[=:]\s*\S+"), r"\1=[REDACTED]"),
+]
+
+
+def out(obj, code=0):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.exit(code)
+
+
+def audit(entry):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        path = os.path.join(LOG_DIR, "audit.jsonl")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def redact(text):
+    for pat, rep in REDACT:
+        text = pat.sub(rep, text)
+    return text
+
+
+def main():
+    if os.geteuid() != 0:
+        out({"ok": False, "error": "dsh-run must run as root (use sudo)"}, 77)
+
+    args = [a for a in sys.argv[1:]]
+    cap_mode = False
+    cap_arg = None
+    if args and args[0] == "--cap":
+        cap_mode = True
+        if len(args) < 4:
+            out({"ok": False, "error": "usage: dsh-run --cap <project> <capability> <arg>"}, 64)
+        project, action, cap_arg = args[1], args[2], args[3]
+    else:
+        if len(args) < 2:
+            out({"ok": False, "error": "usage: dsh-run <project> <action> [--lines N]"}, 64)
+        project, action = args[0], args[1]
+    if not PROJ_RE.match(project) or not ACTION_RE.match(action):
+        out({"ok": False, "error": "invalid project or action"}, 64)
+
+    lines = None
+    if len(args) >= 4 and args[2] == "--lines":
+        if not args[3].isdigit() or not (1 <= int(args[3]) <= 1000):
+            out({"ok": False, "error": "invalid --lines"}, 64)
+        lines = int(args[3])
+
+    manifest_path = os.path.join(BASE, project, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        out({"ok": False, "error": "manifest not found"}, 66)
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    if cap_mode:
+        spec = (manifest.get("capabilities") or {}).get(action)
+        if not spec:
+            out({"ok": False, "error": "capability not allowed: " + action}, 65)
+        allowed = spec.get("allowed") or []
+        if cap_arg not in allowed:
+            out({"ok": False, "error": "argument not allowed for capability"}, 65)
+    else:
+        spec = (manifest.get("actions") or {}).get(action)
+        if not spec:
+            out({"ok": False, "error": "action not allowed: " + action}, 65)
+
+    script_rel = spec.get("script") or ""
+    script = os.path.realpath(os.path.join(BASE, project, script_rel))
+    if not script.startswith(BASE + os.sep + project + os.sep) or not os.path.isfile(script):
+        out({"ok": False, "error": "invalid script path"}, 78)
+
+    st = os.stat(script)
+    if st.st_uid != 0:
+        out({"ok": False, "error": "script must be owned by root"}, 78)
+    if st.st_mode & 0o022:
+        out({"ok": False, "error": "script must not be group/world writable"}, 78)
+
+    h = hashlib.sha256(open(script, "rb").read()).hexdigest()
+    if h != (spec.get("sha256") or "").lower():
+        out({"ok": False, "error": "script sha256 mismatch", "expected": spec.get("sha256"), "actual": h}, 78)
+
+    run_as_root = bool(cap_mode and ((spec.get("run_as") or "service_user") == "root"))
+
+    service_user = manifest.get("service_user") or ""
+    try:
+        pw = pwd.getpwnam(service_user)
+    except KeyError:
+        out({"ok": False, "error": "service user not found: " + service_user}, 67)
+    if pw.pw_uid == 0:
+        out({"ok": False, "error": "service user must not be root"}, 77)
+
+    root = (manifest.get("paths") or {}).get("root") or ""
+    if not root.startswith("/") or not os.path.isdir(root):
+        out({"ok": False, "error": "invalid project root"}, 66)
+
+    env = {
+        "HOME": "/root" if run_as_root else pw.pw_dir,
+        "USER": "root" if run_as_root else service_user,
+        "LOGNAME": "root" if run_as_root else service_user,
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "LANG": "C.UTF-8",
+        "DSH_PROJECT": project,
+        "DSH_PROJECT_ROOT": root,
+        "DSH_ACTION": action,
+    }
+    svc = manifest.get("service") or {}
+    for key, envname in (("port", "DSH_PORT"), ("health_path", "DSH_HEALTH"), ("start", "DSH_START"), ("stop", "DSH_STOP")):
+        if svc.get(key) is not None:
+            env[envname] = str(svc.get(key))
+    if lines is not None:
+        env["DSH_LINES"] = str(lines)
+
+    def drop():
+        os.chdir(root)
+        if run_as_root:
+            return
+        os.setgroups([])
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+
+    timeout = int(spec.get("timeout_sec") or 120)
+    started = time.time()
+    try:
+        proc = subprocess.Popen(
+            ["/bin/bash", script] + ([] if lines is None else ["--lines", str(lines)]) + ([] if cap_arg is None else [cap_arg]),
+            cwd=root, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            preexec_fn=drop, start_new_session=True,
+        )
+        try:
+            so, se = proc.communicate(timeout=timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            so, se = proc.communicate()
+        code = proc.returncode
+    except Exception as exc:  # noqa: BLE001
+        out({"ok": False, "error": "exec failed: " + str(exc)}, 70)
+
+    duration = int((time.time() - started) * 1000)
+    so = so.decode("utf-8", "replace")
+    se = se.decode("utf-8", "replace")
+    truncated = len(so) > MAX_OUT or len(se) > MAX_OUT
+    so, se = so[:MAX_OUT], se[:MAX_OUT]
+    so, se = redact(so), redact(se)
+
+    audit_id = uuid.uuid4().hex
+    audit({
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "audit_id": audit_id, "actor": os.environ.get("SUDO_USER", "unknown"),
+        "project": project, "action": action, "capability": action if cap_mode else None,
+        "cap_arg": cap_arg, "run_as_root": run_as_root, "script": script, "sha256": h,
+        "exit": code, "timed_out": timed_out, "duration_ms": duration,
+        "truncated": truncated, "lines": lines,
+    })
+
+    out({
+        "ok": code == 0 and not timed_out,
+        "project": project, "action": action,
+        "exit": code, "timed_out": timed_out, "duration_ms": duration,
+        "truncated": truncated, "stdout": so, "stderr": se,
+        "audit_id": audit_id,
+    }, 0 if code == 0 and not timed_out else (124 if timed_out else 1))
+
+
+if __name__ == "__main__":
+    main()

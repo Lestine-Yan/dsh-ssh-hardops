@@ -1,0 +1,40 @@
+# dsh-ssh-hardops
+
+> **开发状态：beta 开发中。** 本插件仍在持续开发，功能与接口可能调整，暂不建议使用。
+
+本插件为 DeepSeek Harness 提供受沙箱约束的 SSH 运维能力。远程命令在目标主机的 bwrap 沙箱内以 workspace-write 语义执行；部署动作由 root 拥有的 guard 按项目 manifest 放行；沙箱之外的安装、脚本读取、跨项目读取等操作必须经过人工审批。
+
+## 组成
+
+- **沙箱通道**：每个项目一条独立密钥，`authorized_keys` 中通过 forced command 固定项目 id，登录后直接进入 bwrap。
+- **guard 通道**：另一条密钥进入 `dsh-gateway`，只接受 manifest 中登记的 action，校验脚本属主与 sha256 后以服务用户执行。
+- **审批通道**：`ssh_capability` 生成请求，运维人员在交互式终端中通过 `dsh-ssh-approve` 批准或拒绝，请求有过期时间。
+- **七个工具**：`ssh_status`、`ssh_exec`、`ssh_read`、`ssh_doctor`、`ssh_project_run`、`ssh_upload`、`ssh_capability`。
+
+## 安装
+
+```sh
+npm test
+npm pack
+dsh plugin add ./dsh-ssh-hardops-0.1.0-beta.2.tgz
+```
+
+插件通过 `cordis.patch.yml` 注册到 DSH。服务端组件位于 `server/`，安装入口为 `server/install.sh`；项目密钥、guard 密钥、action 与 capability 分别由对应的 `server/add-*.sh` 脚本登记。
+
+## 配置
+
+项目配置保存在 `$DSH_HOME/dsh-ssh/profiles.json`（`DSH_HOME` 默认为 `~/.dsh`），每个项目包含主机、端口、服务用户、项目根目录、保护目录以及两条本地私钥路径。私钥不进入工具输出，也不发送给模型。
+
+## 文档
+
+插件行为与设计说明位于 [docs/](docs/README.md)：
+
+- [工具设计](docs/工具设计.md)
+- [远程沙箱设计](docs/远程沙箱设计.md)
+- [安全模型与审批](docs/安全模型与审批.md)
+- [服务端组件与部署契约](docs/服务端组件与部署契约.md)
+- [配置与使用](docs/配置与使用.md)
+
+## 许可
+
+[MIT](LICENSE)
