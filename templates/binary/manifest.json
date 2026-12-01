@@ -24,20 +24,30 @@
       "script": "deploy.sh",
       "sha256": "REPLACE_WITH_SHA256_OF_deploy.sh",
       "timeout_sec": 180,
+      "run_as": "service_user",
       "confirm": true
     },
     "status": {
       "script": "status.sh",
       "sha256": "REPLACE_WITH_SHA256_OF_status.sh",
       "timeout_sec": 30,
+      "run_as": "service_user",
       "confirm": false
     },
     "logs": {
       "script": "logs.sh",
       "sha256": "REPLACE_WITH_SHA256_OF_logs.sh",
       "timeout_sec": 30,
-      "confirm": false,
-      "redact": true
+      "run_as": "service_user",
+      "confirm": false
+    },
+    "install_package": {
+      "script": "install_pkg.sh",
+      "sha256": "REPLACE_WITH_SHA256_OF_install_pkg.sh",
+      "timeout_sec": 300,
+      "run_as": "root",
+      "confirm": true,
+      "allowed": ["git"]
     }
   },
   "observability": {
