@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   OUTCOMES, askApproval, approvalNote, statusOf, denialResult,
-  actionApprovalText, capabilityApprovalText,
+  actionApprovalText,
 } from '../src/lib/approval.js'
 
 const agent = { id: 'agent-1' }
@@ -98,22 +98,22 @@ test('denialResult is a JSON-safe failure that keeps extra fields', () => {
   assert.equal(overridden.note, 'cancelled before the guard ran')
 })
 
-test('action approval text explains the target and stays localized', () => {
-  const text = actionApprovalText({ project: 'demo', action: 'deploy', spec: { confirm: true, timeout_sec: 180 } })
+test('confirm approval text explains the target and stays localized', () => {
+  const text = actionApprovalText({ project: 'demo', action: 'deploy', spec: { confirm: true, timeout_sec: 180, run_as: 'service_user' } })
   assert.match(text.reason, /deploy/)
   assert.match(text.reason, /demo/)
   assert.match(text.reason, /180s/)
+  assert.match(text.reason, /service user/)
   assert.equal(text.displayReason.en, text.reason)
   assert.match(text.displayReason.zh, /deploy/)
   assert.match(text.displayReason.zh, /180 秒/)
 })
 
-test('capability approval text marks root capabilities', () => {
-  const root = capabilityApprovalText({ project: 'demo', capability: 'install_package', arg: 'nginx', spec: { run_as: 'root' } })
-  assert.match(root.reason, /install_package/)
-  assert.match(root.reason, /as root/)
-  assert.match(root.displayReason.zh, /root/)
-  const user = capabilityApprovalText({ project: 'demo', capability: 'script_read', arg: 'deploy.sh', spec: { run_as: 'service_user' } })
-  assert.match(user.reason, /service user/)
-  assert.match(user.displayReason.zh, /项目服务用户/)
+test('confirm approval text carries the argument and the root identity', () => {
+  const text = actionApprovalText({ project: 'demo', action: 'install_package', arg: 'git', spec: { run_as: 'root', timeout_sec: 300 } })
+  assert.match(text.reason, /install_package/)
+  assert.match(text.reason, /"git"/)
+  assert.match(text.reason, /as root/)
+  assert.match(text.displayReason.zh, /git/)
+  assert.match(text.displayReason.zh, /root/)
 })

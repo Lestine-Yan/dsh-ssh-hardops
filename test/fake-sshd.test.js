@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { buildArgs, redact } from '../src/lib/ssh.js'
-import { actionCommand, capabilityCommand, DESCRIBE_COMMAND } from '../src/lib/guard-commands.js'
+import { runCommand } from '../src/lib/guard-commands.js'
 
 test('buildArgs pins key, port and no prompts', () => {
   const args = buildArgs({ host: 'example.com', user: 'dshagent', keyPath: 'C:/k', port: 2222 }, 'id')
@@ -22,20 +22,15 @@ test('redact removes secrets but keeps error text', () => {
   assert.doesNotMatch(redact('sk-abcdefghijklmnop'), /sk-abcdef/)
 })
 
-test('logs carries a clamped --lines and other actions stay bare', () => {
-  assert.equal(actionCommand('logs', 400), 'logs --lines 400')
-  assert.equal(actionCommand('logs', 5000), 'logs --lines 1000')
-  assert.equal(actionCommand('logs', 0), 'logs')
-  assert.equal(actionCommand('logs'), 'logs')
-  assert.equal(actionCommand('deploy', 400), 'deploy')
-  assert.equal(actionCommand('status'), 'status')
+test('a bare action stays bare', () => {
+  assert.equal(runCommand('status'), 'status')
+  assert.equal(runCommand('deploy', {}), 'deploy')
+  assert.equal(runCommand('deploy', { lines: 0 }), 'deploy')
 })
 
-test('capability commands carry the capability and its argument', () => {
-  assert.equal(capabilityCommand('install_package', 'nginx'), 'cap install_package nginx')
-  assert.equal(capabilityCommand('script_read', 'deploy.sh'), 'cap script_read deploy.sh')
-})
-
-test('describe is a fixed read-only guard command', () => {
-  assert.equal(DESCRIBE_COMMAND, 'describe')
+test('an argument and clamped lines follow the action', () => {
+  assert.equal(runCommand('install_package', { arg: 'git' }), 'install_package --arg git')
+  assert.equal(runCommand('logs', { lines: 400 }), 'logs --lines 400')
+  assert.equal(runCommand('logs', { lines: 5000 }), 'logs --lines 1000')
+  assert.equal(runCommand('install_package', { arg: 'git', lines: 10 }), 'install_package --arg git --lines 10')
 })

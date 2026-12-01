@@ -3,11 +3,11 @@ import path from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { Pool, getProject, profilesPath, redact } from './lib/ssh.js'
-import { CAPABILITIES, ACTION_RE } from './lib/capabilities.js'
-import { askApproval, denialResult, actionApprovalText, capabilityApprovalText } from './lib/approval.js'
-import { actionCommand, capabilityCommand, DESCRIBE_COMMAND } from './lib/guard-commands.js'
+import { ACTION_RE, ARG_RE } from './lib/names.js'
+import { askApproval, denialResult, actionApprovalText } from './lib/approval.js'
+import { runCommand, DESCRIBE_COMMAND } from './lib/guard-commands.js'
 import { createManifestReader } from './lib/describe.js'
-import { decideAction, decideCapability } from './lib/gate.js'
+import { lookup, checkArgument, needsConfirm } from './lib/gate.js'
 
 export const name = 'dsh-ssh-hardops'
 export const inject = ['tools']
@@ -43,13 +43,13 @@ export function apply(ctx, config) {
     return await pool.exec(project, profile, command, { timeoutMs, maxBytes })
   }
 
-  // guard 通道：项目密钥进不了 dsh-gateway，只有 guard 密钥能触发 action 与 capability。
-  const guardExec = async (project, command, timeoutMs) => {
+  // guard 通道：项目密钥进不了 dsh-gateway，只有 guard 密钥能触发动作与 manifest 变更。
+  const guardExec = async (project, command, timeoutMs, stdin) => {
     const profile = getProject(config.profilesPath, project)
     if (!profile.guardKeyPath) throw new Error('profile has no guardKeyPath')
     const guardProfile = { ...profile, keyPath: profile.guardKeyPath }
     const timeout = timeoutMs === undefined ? (profile.guardTimeoutMs || 300000) : timeoutMs
-    return await pool.exec(project + ':guard', guardProfile, command, { timeoutMs: timeout, maxBytes })
+    return await pool.exec(project + ':guard', guardProfile, command, { timeoutMs: timeout, maxBytes, stdin })
   }
 
   const readManifest = async (project) => {
@@ -64,15 +64,30 @@ export function apply(ctx, config) {
   }
   const manifests = createManifestReader({ readManifest, ttlSec: config.describeTtlSec })
 
-  // 元数据不可得时返回 null：门禁据此向"要审批"退化，而不是跳过审批。
+  // 元数据不可得时返回 null：执行路径会跳过本地校验，改由守卫按 manifest 判定。
   const manifestOf = async (project) => {
     try { return await manifests.get(project) } catch { return null }
   }
 
-  const manifestSpec = (spec, group, name) => {
-    if (spec === null || spec === undefined) return undefined
-    const entries = spec[group]
-    return entries === undefined || entries === null ? undefined : entries[name]
+  // 读取项目根内的一个文件（用于登记前算哈希与取预览）。
+  const readProjectFile = async (project, rel, limit) => {
+    const profile = getProject(config.profilesPath, project)
+    const root = profile.root || ''
+    if (!root.startsWith('/')) throw new Error('profile.root missing')
+    const full = safePath(root, rel)
+    for (const p of profile.protect || []) {
+      const guarded = safePath(root, p)
+      if (full === guarded || full.startsWith(guarded + '/')) throw new Error('path is protected: ' + p)
+    }
+    const cap = Math.min(limit || maxBytes, 256 * 1024)
+    const b64p = Buffer.from(full, 'utf8').toString('base64')
+    const cmd = "p=$(printf %s '" + b64p + "' | base64 -d); stat -c %s -- \"$p\"; head -c " + cap + " -- \"$p\" | base64 -w0"
+    const r = await exec(project, cmd, 20000)
+    if (r.exitCode !== 0) throw new Error('read failed: ' + String(redact(r.stderr)).trim().slice(0, 200))
+    const nl = r.stdout.indexOf('\n')
+    const size = parseInt(r.stdout.slice(0, nl), 10)
+    const buf = Buffer.from(r.stdout.slice(nl + 1).trim(), 'base64')
+    return { path: full, size, data: buf, truncated: Number.isFinite(size) && size > buf.length }
   }
 
   ctx.tools.register(defineTool({
@@ -120,23 +135,8 @@ export function apply(ctx, config) {
     output: textOut(),
     async execute(args) {
       try {
-        const profile = getProject(config.profilesPath, args.project)
-        const root = profile.root || ''
-        if (!root.startsWith('/')) throw new Error('profile.root missing')
-        const full = safePath(root, args.path)
-        for (const p of profile.protect || []) {
-          const guarded = safePath(root, p)
-          if (full === guarded || full.startsWith(guarded + '/')) throw new Error('path is protected: ' + p)
-        }
-        const limit = Math.min(args.maxBytes || maxBytes, maxBytes)
-        const b64p = Buffer.from(full, 'utf8').toString('base64')
-        const cmd = "p=$(printf %s '" + b64p + "' | base64 -d); stat -c %s -- \"$p\"; head -c " + limit + " -- \"$p\" | base64 -w0"
-        const r = await exec(args.project, cmd, 20000)
-        const nl = r.stdout.indexOf('\n')
-        const size = parseInt(r.stdout.slice(0, nl), 10)
-        const b64 = r.stdout.slice(nl + 1).trim()
-        const buf = Buffer.from(b64, 'base64')
-        return enc({ ok: r.exitCode === 0, size, bytes: buf.length, truncated: Number.isFinite(size) && size > buf.length, path: full, content: buf.toString('utf8') })
+        const file = await readProjectFile(args.project, args.path, Math.min(args.maxBytes || maxBytes, maxBytes))
+        return enc({ ok: true, size: file.size, bytes: file.data.length, truncated: file.truncated, path: file.path, content: file.data.toString('utf8') })
       } catch (e) {
         return enc({ ok: false, error: e.message })
       }
@@ -169,32 +169,54 @@ export function apply(ctx, config) {
   }))
 
   ctx.tools.register(defineTool({
+    name: 'ssh_manifest',
+    description: 'Read the project manifest registry: registered commands with their run_as identity, argument whitelist, confirm flag and timeout. Read-only, no approval.',
+    parameters: { project: { type: 'string', required: true, description: 'Project id' } },
+    output: textOut(),
+    async execute(args) {
+      try {
+        const spec = await manifestOf(args.project)
+        if (spec === null) throw new Error('manifest metadata unavailable: guard describe failed')
+        return enc({ ok: true, project: args.project, service_user: spec.service_user, root: spec.root, commands: spec.commands })
+      } catch (e) {
+        return enc({ ok: false, error: e.message })
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
     name: 'ssh_project_run',
-    description: 'Run a project action through the root-owned guard (dsh-run) via dsh-gateway. Actions the server manifest marks as confirm require DSH user approval before anything executes.',
+    description: 'Run a command registered in the project manifest through the root-owned guard. Registered entries are pre-approved and run without asking; an entry marked confirm: true asks the DSH user every time. Entries may declare an argument whitelist (pass arg).',
     parameters: {
       project: { type: 'string', required: true, description: 'Project id' },
-      action: { type: 'string', required: true, description: 'Action name declared in the project manifest' },
-      lines: { type: 'number', description: 'For logs: number of lines (1-1000)' },
+      action: { type: 'string', required: true, description: 'Registered command name from the project manifest' },
+      arg: { type: 'string', description: 'Whitelisted argument for entries that declare one, matching ^[A-Za-z0-9._-]{1,64}$' },
+      lines: { type: 'number', description: 'For logs-style entries: number of lines (1-1000)' },
     },
     output: textOut(),
     async execute(args, call) {
       try {
         if (!ACTION_RE.test(String(args.action || ''))) throw new Error('invalid action')
+        if (args.arg !== undefined && args.arg !== null && !ARG_RE.test(String(args.arg))) throw new Error('invalid arg')
         // profile 缺 guard 密钥时先失败，避免为一个注定无法执行的调用弹审批。
         if (!getProject(config.profilesPath, args.project).guardKeyPath) throw new Error('profile has no guardKeyPath')
         const spec = await manifestOf(args.project)
-        const gate = decideAction(spec, args.action)
-        if (gate.kind === 'deny') {
-          return enc({ ok: false, status: 'denied', project: args.project, action: args.action, error: gate.reason })
+        const entry = lookup(spec, args.action)
+        if (spec !== null && entry === undefined) {
+          return enc({ ok: false, status: 'denied', project: args.project, action: args.action, error: 'action not registered in the project manifest: ' + args.action })
+        }
+        if (entry !== undefined) {
+          const verdict = checkArgument(entry, args.arg)
+          if (!verdict.ok) return enc({ ok: false, status: 'denied', project: args.project, action: args.action, error: verdict.reason })
         }
         let approval = 'not-required'
-        if (gate.kind === 'ask') {
+        if (needsConfirm(entry)) {
           const decision = await askApproval(ctx.get('approval'), {
             agent: call.agent,
             callId: call.callId,
             signal: call.signal,
             toolName: 'ssh_project_run',
-            ...actionApprovalText({ project: args.project, action: args.action, spec: manifestSpec(spec, 'actions', args.action) }),
+            ...actionApprovalText({ project: args.project, action: args.action, arg: args.arg, spec: entry }),
           })
           if (decision.outcome !== 'allowed-once') {
             return enc(denialResult(decision.outcome, { project: args.project, action: args.action, note: decision.note }))
@@ -204,7 +226,7 @@ export function apply(ctx, config) {
           }
           approval = 'allowed-once'
         }
-        const r = await guardExec(args.project, actionCommand(args.action, args.lines))
+        const r = await guardExec(args.project, runCommand(args.action, { arg: args.arg, lines: args.lines }))
         let parsed = null
         try { parsed = JSON.parse(r.stdout) } catch { parsed = null }
         if (r.exitCode === 65) manifests.invalidate(args.project)
@@ -257,54 +279,6 @@ export function apply(ctx, config) {
         }
         const sum = await exec(args.project, 'sha256sum "$DSH_PROJECT_ROOT/' + remote + '" | cut -d" " -f1', 10000)
         return enc({ ok: true, bytes: buf.length, chunks, remote, sha256: sum.stdout.trim() })
-      } catch (e) {
-        return enc({ ok: false, error: e.message })
-      }
-    },
-  }))
-
-  ctx.tools.register(defineTool({
-    name: 'ssh_capability',
-    description: 'Request one out-of-workspace capability (' + CAPABILITIES.join(', ') + ') and run it only after the DSH user approves this call. The argument must be whitelisted in the server manifest.',
-    parameters: {
-      project: { type: 'string', required: true, description: 'Project id' },
-      capability: { type: 'string', required: true, description: 'One of: ' + CAPABILITIES.join(', ') },
-      arg: { type: 'string', required: true, description: 'Capability argument (package name / script name); must be whitelisted server-side' },
-    },
-    output: textOut(),
-    async execute(args, call) {
-      try {
-        // profile 缺 guard 密钥时先失败，避免为一个注定无法执行的调用弹审批。
-        if (!getProject(config.profilesPath, args.project).guardKeyPath) throw new Error('profile has no guardKeyPath')
-        const spec = await manifestOf(args.project)
-        const gate = decideCapability(spec, args.capability, args.arg)
-        if (gate.kind === 'deny') {
-          return enc({ ok: false, status: 'denied', project: args.project, capability: args.capability, arg: args.arg, error: gate.reason })
-        }
-        const decision = await askApproval(ctx.get('approval'), {
-          agent: call.agent,
-          callId: call.callId,
-          signal: call.signal,
-          toolName: 'ssh_capability',
-          ...capabilityApprovalText({ project: args.project, capability: args.capability, arg: args.arg, spec: manifestSpec(spec, 'capabilities', args.capability) }),
-        })
-        if (decision.outcome !== 'allowed-once') {
-          return enc(denialResult(decision.outcome, { project: args.project, capability: args.capability, arg: args.arg, note: decision.note }))
-        }
-        if (call.signal.aborted) {
-          return enc(denialResult('cancelled', { project: args.project, capability: args.capability, arg: args.arg, note: 'the call was cancelled before the guard ran; nothing was executed' }))
-        }
-        const r = await guardExec(args.project, capabilityCommand(args.capability, args.arg))
-        let parsed = null
-        try { parsed = JSON.parse(r.stdout) } catch { parsed = null }
-        if (r.exitCode === 65) manifests.invalidate(args.project)
-        const ok = r.exitCode === 0 && !!(parsed && parsed.ok)
-        return enc({
-          ok, status: 'executed', approval: 'allowed-once',
-          project: args.project, capability: args.capability, arg: args.arg,
-          exitCode: r.exitCode, timedOut: r.timedOut, result: parsed,
-          stderr: redact(r.stderr).trim().slice(0, 2000),
-        })
       } catch (e) {
         return enc({ ok: false, error: e.message })
       }
