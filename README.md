@@ -2,21 +2,21 @@
 
 > **开发状态：beta 开发中。** 本插件仍在持续开发，功能与接口可能调整，暂不建议使用。
 
-本插件为 DeepSeek Harness 提供受沙箱约束的 SSH 运维能力。远程命令在目标主机的 bwrap 沙箱内以 workspace-write 语义执行；部署动作由 root 拥有的 guard 按项目 manifest 放行；沙箱之外的安装、脚本读取、跨项目读取等操作必须经过人工审批。
+本插件为 DeepSeek Harness 提供受沙箱约束的 SSH 运维能力。远程命令默认在目标主机的 bwrap 沙箱内以 workspace-write 语义执行；部署、启停等高频动作登记在项目 manifest 中，由 root 拥有的 guard 直接执行而不打断人——**登记即授权**。只有登记 manifest、以 root 提权执行、以及显式标记 `confirm` 的动作才经 Harness 的用户审批。
 
 ## 组成
 
 - **沙箱通道**：每个项目一条独立密钥，`authorized_keys` 中通过 forced command 固定项目 id，登录后直接进入 bwrap。
 - **guard 通道**：另一条密钥进入 `dsh-gateway`，只接受 manifest 中登记的 action，校验脚本属主与 sha256 后以服务用户执行。
-- **审批通道**：`ssh_capability` 生成请求，运维人员在交互式终端中通过 `dsh-ssh-approve` 批准或拒绝，请求有过期时间。
-- **七个工具**：`ssh_status`、`ssh_exec`、`ssh_read`、`ssh_doctor`、`ssh_project_run`、`ssh_upload`、`ssh_capability`。
+- **授权通道**：manifest 变更（`ssh_action_register` / `ssh_action_remove`）与 `ssh_exec` 的 root 提权通过 Harness 的 approval 通道授权，用户在 DSH 界面里对当前工具调用直接批准或拒绝；只有 `allowed-once` 才执行，会话禁用审批时一律拒绝。
+- **九个工具**：`ssh_status`、`ssh_exec`（含 root 提权）、`ssh_read`、`ssh_doctor`、`ssh_manifest`、`ssh_project_run`、`ssh_action_register`、`ssh_action_remove`、`ssh_upload`。
 
 ## 安装
 
 ```sh
 npm test
 npm pack
-dsh plugin add ./dsh-ssh-hardops-0.1.0-beta.2.tgz
+dsh plugin add ./dsh-ssh-hardops-0.3.0-beta.1.tgz
 ```
 
 插件通过 `cordis.patch.yml` 注册到 DSH。服务端组件位于 `server/`，安装入口为 `server/install.sh`；项目密钥、guard 密钥、action 与 capability 分别由对应的 `server/add-*.sh` 脚本登记。

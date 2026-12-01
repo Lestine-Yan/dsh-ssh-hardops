@@ -81,6 +81,12 @@ export class Pool {
       let timedOut = false
       let settled = false
       const child = spawn(bin, args, { windowsHide: true })
+      // 强制命令（describe / admin / exec-root）从 stdin 读 JSON；普通命令立刻收到 EOF，
+      // 避免远端读 stdin 的命令把连接挂住。
+      try {
+        child.stdin.on('error', () => {})
+        child.stdin.end(opts.stdin === undefined ? undefined : opts.stdin)
+      } catch {}
 
       const finish = (result) => {
         if (settled) return

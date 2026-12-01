@@ -70,11 +70,50 @@ await need('guard 拒绝未登记动作', async () => {
   r.exitCode === 65 ? ok('guard 拒绝未登记动作', 'exit=65') : bad('guard 拒绝未登记动作', 'exit=' + r.exitCode)
 })
 
-await need('guard 拒绝白名单外的能力参数', async () => {
-  const r = await guard('cap install_package openssh-server')
-  const text = r.stdout + r.stderr
-  const rejected = /argument not allowed|capability not allowed/.test(text)
-  rejected ? ok('guard 拒绝白名单外的能力参数') : bad('guard 拒绝白名单外的能力参数', text.trim().slice(0, 120))
+await need('guard describe 返回登记表', async () => {
+  const r = await guard('describe', 30000)
+  let meta = null
+  try { meta = JSON.parse(r.stdout) } catch { meta = null }
+  if (!meta || meta.ok !== true) throw new Error('describe 未返回 ok=true: ' + (r.stdout + r.stderr).trim().slice(0, 120))
+  const commands = meta.commands || {}
+  const names = Object.keys(commands)
+  if (names.length === 0) throw new Error('describe 没有返回任何登记项')
+  for (const [name, spec] of Object.entries(commands)) {
+    if (typeof spec.confirm !== 'boolean') throw new Error(name + ' 的 confirm 不是布尔值')
+    if (spec.run_as !== 'root' && spec.run_as !== 'service_user') throw new Error(name + ' 的 run_as 非法')
+    if (typeof spec.script !== 'string' || spec.script === '') throw new Error(name + ' 的 script 非法')
+    if (spec.allowed !== undefined && !Array.isArray(spec.allowed)) throw new Error(name + ' 的 allowed 不是数组')
+  }
+  ok('guard describe 返回登记表', 'commands=' + names.length)
+})
+
+await need('guard 拒绝白名单外的参数', async () => {
+  const meta = JSON.parse((await guard('describe', 30000)).stdout)
+  const entry = Object.entries(meta.commands || {}).find(([, spec]) => Array.isArray(spec.allowed) && spec.allowed.length > 0)
+  if (!entry) { ok('guard 拒绝白名单外的参数', 'skipped: 没有带白名单的登记项'); return }
+  const [name, spec] = entry
+  const probe = '__dsh_not_allowed__'
+  if ((spec.allowed || []).includes(probe)) { ok('guard 拒绝白名单外的参数', 'skipped: 白名单恰好包含探针'); return }
+  const r = await guard('cap ' + name + ' ' + probe, 30000)
+  const text = (r.stdout || '') + (r.stderr || '')
+  if (r.exitCode !== 65 || !/argument not allowed/.test(text)) {
+    throw new Error('guard 未按白名单拒绝探针：exit=' + r.exitCode + ' ' + text.trim().slice(0, 120))
+  }
+  ok('guard 拒绝白名单外的参数', name)
+})
+
+await need('exec-root 拒绝空 payload', async () => {
+  const r = await guard('exec-root', 30000)
+  const text = (r.stdout || '') + (r.stderr || '')
+  if (r.exitCode !== 64 || !/payload/.test(text)) throw new Error('exec-root 空 payload 未拒绝：exit=' + r.exitCode + ' ' + text.trim().slice(0, 120))
+  ok('exec-root 拒绝空 payload', 'exit=64')
+})
+
+await need('admin 拒绝空 payload', async () => {
+  const r = await guard('admin register', 30000)
+  const text = (r.stdout || '') + (r.stderr || '')
+  if (r.exitCode !== 64 || !/payload/.test(text)) throw new Error('admin 空 payload 未拒绝：exit=' + r.exitCode + ' ' + text.trim().slice(0, 120))
+  ok('admin 拒绝空 payload', 'exit=64')
 })
 
 pool.close(project)

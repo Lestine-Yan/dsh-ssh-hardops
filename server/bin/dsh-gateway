@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-# dsh-gateway —— guard 入口：接受 "<action> [--lines N]" 或 "cap <capability> <arg>"。
+# dsh-gateway —— guard 入口。语法：
+#   <action> [--arg X] [--lines N]   执行登记项
+#   cap <action> <arg>               旧参数式调用（兼容）
+#   describe                         只读登记表
+#   exec-root                        以 root 执行，payload 走 stdin
+#   admin <register|remove>          manifest 变更，payload 走 stdin
+# describe / exec-root / admin 是保留命令，manifest 中同名 action 不可达。
 # authorized_keys: command="/opt/dsh/bin/dsh-gateway <project>",restrict,no-pty ...
 import os
 import re
 import sys
 
 PROJ_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
-CMD_RE = re.compile(r"^([a-z][a-z0-9_-]{0,31})(?:\s+--lines\s+([0-9]{1,4}))?\s*$")
+CMD_RE = re.compile(r"^([a-z][a-z0-9_-]{0,31})(?:\s+--arg\s+([A-Za-z0-9._-]{1,64}))?(?:\s+--lines\s+([0-9]{1,4}))?\s*$")
 CAP_RE = re.compile(r"^cap\s+([a-z][a-z0-9_]{0,31})\s+([A-Za-z0-9._-]{1,64})$")
+ADMIN_RE = re.compile(r"^admin\s+(register|remove)$")
+RESERVED = ("describe", "exec-root", "admin")
 
 
 def die(msg, code=64):
@@ -28,22 +36,36 @@ def main():
     if "\n" in raw or "\r" in raw or len(raw) > 200:
         die("invalid command")
 
+    run = "/opt/dsh/bin/dsh-run"
     sudo = "/usr/bin/sudo" if os.path.exists("/usr/bin/sudo") else "/bin/sudo"
     if not os.path.exists(sudo):
         die("sudo not found", 69)
 
     argv = None
-    m = CAP_RE.match(raw)
-    if m:
-        argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", "--cap", project, m.group(1), m.group(2)]
+    if raw == "describe":
+        argv = [sudo, "-n", run, "--describe", project]
+    elif raw == "exec-root":
+        argv = [sudo, "-n", run, "--exec-root", project]
     else:
-        m2 = CMD_RE.match(raw)
-        if not m2:
-            die("invalid command syntax")
-        action, lines = m2.group(1), m2.group(2)
-        argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", project, action]
-        if lines:
-            argv += ["--lines", lines]
+        m0 = ADMIN_RE.match(raw)
+        if m0:
+            argv = [sudo, "-n", run, "--admin", m0.group(1), project]
+        else:
+            m = CAP_RE.match(raw)
+            if m:
+                argv = [sudo, "-n", run, "--cap", project, m.group(1), m.group(2)]
+            else:
+                m2 = CMD_RE.match(raw)
+                if not m2:
+                    die("invalid command syntax")
+                action, arg, lines = m2.group(1), m2.group(2), m2.group(3)
+                if action in RESERVED:
+                    die("reserved command name")
+                argv = [sudo, "-n", run, project, action]
+                if arg:
+                    argv += ["--arg", arg]
+                if lines:
+                    argv += ["--lines", lines]
 
     os.environ.pop("SSH_ORIGINAL_COMMAND", None)
     os.execv(sudo, argv)
