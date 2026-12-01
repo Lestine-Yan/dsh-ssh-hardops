@@ -1,11 +1,13 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { Pool, getProject, profilesPath, redact } from './lib/ssh.js'
 import { ACTION_RE, ARG_RE } from './lib/names.js'
-import { askApproval, denialResult, actionApprovalText } from './lib/approval.js'
-import { runCommand, DESCRIBE_COMMAND } from './lib/guard-commands.js'
+import { askApproval, denialResult, actionApprovalText, registerApprovalText, removeApprovalText } from './lib/approval.js'
+import { runCommand, adminCommand, DESCRIBE_COMMAND } from './lib/guard-commands.js'
+import { MAX_SOURCE_BYTES, parseAllowed, registerPayload, removePayload } from './lib/manifest-ops.js'
 import { createManifestReader } from './lib/describe.js'
 import { lookup, checkArgument, needsConfirm } from './lib/gate.js'
 
@@ -67,6 +69,17 @@ export function apply(ctx, config) {
   // 元数据不可得时返回 null：执行路径会跳过本地校验，改由守卫按 manifest 判定。
   const manifestOf = async (project) => {
     try { return await manifests.get(project) } catch { return null }
+  }
+
+  // manifest 变更统一入口：payload 走 stdin，守卫侧再校验一次哈希与属主。
+  const adminApply = async (project, verb, payload) => {
+    const r = await guardExec(project, adminCommand(verb), 60000, JSON.stringify(payload))
+    let parsed = null
+    try { parsed = JSON.parse(r.stdout) } catch { parsed = null }
+    if (parsed === null) {
+      throw new Error('guard admin ' + verb + ' failed: exit ' + r.exitCode + ' ' + String(redact(r.stderr)).trim().slice(0, 200))
+    }
+    return { exitCode: r.exitCode, result: parsed, stderr: redact(r.stderr).trim().slice(0, 2000) }
   }
 
   // 读取项目根内的一个文件（用于登记前算哈希与取预览）。
@@ -235,6 +248,118 @@ export function apply(ctx, config) {
           ok, exitCode: r.exitCode, timedOut: r.timedOut, approval, result: parsed,
           raw: parsed ? undefined : redact(r.stdout).slice(0, 4000),
           stderr: redact(r.stderr).trim().slice(0, 2000),
+        })
+      } catch (e) {
+        return enc({ ok: false, error: e.message })
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'ssh_action_register',
+    description: 'Register (or replace) a project command. Installs the script root-owned on the target host, records its sha256 and rewrites the manifest. The DSH user must approve every registration: the card shows the target path, run_as identity, allow-list, hash and a script preview.',
+    parameters: {
+      project: { type: 'string', required: true, description: 'Project id' },
+      name: { type: 'string', required: true, description: 'Registered command name, ^[a-z][a-z0-9_]{0,31}$' },
+      sourcePath: { type: 'string', required: true, description: 'Script path inside the project root (upload it to .incoming/ first), at most 256 KiB' },
+      runAs: { type: 'string', description: 'root or service_user (default service_user)' },
+      allowed: { type: 'string', description: 'Comma-separated argument whitelist; the entry then requires arg' },
+      confirm: { type: 'boolean', description: 'Ask the DSH user on every run of this entry (default false)' },
+      timeoutSec: { type: 'number', description: 'Timeout in seconds, 1-3600 (default 120)' },
+      overwrite: { type: 'boolean', description: 'Replace an existing registration with the same name' },
+      justification: { type: 'string', description: 'One sentence for the user explaining why this registration is needed' },
+    },
+    output: textOut(),
+    async execute(args, call) {
+      try {
+        if (!ACTION_RE.test(String(args.name || ''))) throw new Error('invalid action name')
+        if (!getProject(config.profilesPath, args.project).guardKeyPath) throw new Error('profile has no guardKeyPath')
+        const spec = await manifestOf(args.project)
+        if (lookup(spec, args.name) !== undefined && args.overwrite !== true) {
+          return enc({ ok: false, status: 'denied', project: args.project, action: args.name, error: 'action already registered; pass overwrite: true to replace it' })
+        }
+        const file = await readProjectFile(args.project, args.sourcePath, MAX_SOURCE_BYTES)
+        if (file.truncated) throw new Error('source too large (256 KiB cap): ' + file.path)
+        const sha256 = createHash('sha256').update(file.data).digest('hex')
+        const payload = registerPayload({
+          name: args.name,
+          source: args.sourcePath,
+          sha256,
+          runAs: args.runAs,
+          allowed: parseAllowed(args.allowed),
+          confirm: args.confirm,
+          timeoutSec: args.timeoutSec,
+          justification: args.justification,
+        })
+        const target = '/opt/dsh/projects/' + args.project + '/' + args.name + '.sh'
+        const preview = file.data.toString('utf8').split('\n').slice(0, 20).join('\n').slice(0, 1500)
+        const decision = await askApproval(ctx.get('approval'), {
+          agent: call.agent,
+          callId: call.callId,
+          signal: call.signal,
+          toolName: 'ssh_action_register',
+          ...registerApprovalText({ project: args.project, payload, target, preview }),
+        })
+        if (decision.outcome !== 'allowed-once') {
+          return enc(denialResult(decision.outcome, { project: args.project, action: args.name, sha256, note: decision.note }))
+        }
+        if (call.signal.aborted) {
+          return enc(denialResult('cancelled', { project: args.project, action: args.name, note: 'the call was cancelled before the guard ran; nothing was registered' }))
+        }
+        const applied = await adminApply(args.project, 'register', payload)
+        manifests.invalidate(args.project)
+        const ok = applied.exitCode === 0 && applied.result.ok === true
+        return enc({
+          ok, status: ok ? 'registered' : 'failed', approval: 'allowed-once',
+          project: args.project, action: args.name, sha256, target: applied.result.script,
+          runAs: payload.run_as, allowed: payload.allowed, confirm: payload.confirm,
+          auditId: applied.result.audit_id, error: applied.result.error,
+        })
+      } catch (e) {
+        return enc({ ok: false, error: e.message })
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'ssh_action_remove',
+    description: 'Remove a registered project command and delete its installed script. The DSH user must approve every removal.',
+    parameters: {
+      project: { type: 'string', required: true, description: 'Project id' },
+      name: { type: 'string', required: true, description: 'Registered command name' },
+      justification: { type: 'string', description: 'One sentence for the user explaining why this removal is needed' },
+    },
+    output: textOut(),
+    async execute(args, call) {
+      try {
+        if (!ACTION_RE.test(String(args.name || ''))) throw new Error('invalid action name')
+        if (!getProject(config.profilesPath, args.project).guardKeyPath) throw new Error('profile has no guardKeyPath')
+        const spec = await manifestOf(args.project)
+        const entry = lookup(spec, args.name)
+        if (spec !== null && entry === undefined) {
+          return enc({ ok: false, status: 'denied', project: args.project, action: args.name, error: 'action not registered in the project manifest: ' + args.name })
+        }
+        const script = entry === undefined || entry.script === undefined ? undefined : '/opt/dsh/projects/' + args.project + '/' + entry.script
+        const decision = await askApproval(ctx.get('approval'), {
+          agent: call.agent,
+          callId: call.callId,
+          signal: call.signal,
+          toolName: 'ssh_action_remove',
+          ...removeApprovalText({ project: args.project, name: args.name, script }),
+        })
+        if (decision.outcome !== 'allowed-once') {
+          return enc(denialResult(decision.outcome, { project: args.project, action: args.name, note: decision.note }))
+        }
+        if (call.signal.aborted) {
+          return enc(denialResult('cancelled', { project: args.project, action: args.name, note: 'the call was cancelled before the guard ran; nothing was removed' }))
+        }
+        const applied = await adminApply(args.project, 'remove', removePayload({ name: args.name, justification: args.justification }))
+        manifests.invalidate(args.project)
+        const ok = applied.exitCode === 0 && applied.result.ok === true
+        return enc({
+          ok, status: ok ? 'removed' : 'failed', approval: 'allowed-once',
+          project: args.project, action: args.name, script: applied.result.script,
+          auditId: applied.result.audit_id, error: applied.result.error,
         })
       } catch (e) {
         return enc({ ok: false, error: e.message })

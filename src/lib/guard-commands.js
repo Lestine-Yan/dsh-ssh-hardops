@@ -2,6 +2,10 @@
 
 export const DESCRIBE_COMMAND = 'describe'
 
+export function adminCommand(verb) {
+  return 'admin ' + verb
+}
+
 export function runCommand(action, { arg, lines } = {}) {
   let command = action
   if (arg !== undefined && arg !== null && arg !== '') command += ' --arg ' + arg

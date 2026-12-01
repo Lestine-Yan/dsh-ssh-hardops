@@ -71,3 +71,29 @@ export function actionApprovalText({ project, action, arg, spec }) {
   const zh = '在项目「' + project + '」上通过 root 守卫执行已登记动作「' + action + '」' + zhArgs + '，以' + (root ? ' root ' : '项目服务用户') + '身份运行' + zhTail + '。该动作被标记为需要确认，因此每次都会询问。'
   return { reason: en, displayReason: { en, zh } }
 }
+
+function withPreview(line, preview, header) {
+  return preview === undefined || preview === '' ? line : line + '\n\n' + header + '\n' + preview
+}
+
+// 登记审批必须让人看见要装什么：目标路径、运行身份、参数白名单、哈希与脚本预览。
+export function registerApprovalText({ project, payload, target, preview }) {
+  const root = payload.run_as === 'root'
+  const allowedEn = Array.isArray(payload.allowed) && payload.allowed.length > 0 ? ', allow-list ' + payload.allowed.join(', ') : ''
+  const allowedZh = Array.isArray(payload.allowed) && payload.allowed.length > 0 ? '，参数白名单 ' + payload.allowed.join(', ') : ''
+  const confirmEn = payload.confirm ? ', confirm every run' : ''
+  const confirmZh = payload.confirm ? '，每次执行前确认' : ''
+  const en = 'Register "' + payload.name + '" on project "' + project + '": install the script root-owned at ' + target + ', run it as ' + (root ? 'root' : 'the project service user') + ' with a ' + payload.timeout_sec + 's timeout' + allowedEn + confirmEn + ', sha256 ' + payload.expect_sha256 + '.'
+  const zh = '把脚本登记为项目「' + project + '」的动作「' + payload.name + '」：由 root 安装到 ' + target + '，以' + (root ? ' root ' : '项目服务用户') + '身份运行，超时 ' + payload.timeout_sec + ' 秒' + allowedZh + confirmZh + '，sha256 ' + payload.expect_sha256 + '。'
+  return {
+    reason: en,
+    displayReason: { en: withPreview(en, preview, '--- script preview ---'), zh: withPreview(zh, preview, '—— 脚本预览 ——') },
+  }
+}
+
+export function removeApprovalText({ project, name, script }) {
+  const target = script === undefined || script === '' ? '' : ' ' + script
+  const en = 'Remove "' + name + '" from project "' + project + '" and delete its installed script' + target + '.'
+  const zh = '从项目「' + project + '」移除动作「' + name + '」' + (target === '' ? '' : '并删除已安装脚本 ' + target) + '。'
+  return { reason: en, displayReason: { en, zh } }
+}

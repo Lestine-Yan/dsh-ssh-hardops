@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import {
   OUTCOMES, askApproval, approvalNote, statusOf, denialResult,
   actionApprovalText,
+  registerApprovalText,
+  removeApprovalText,
 } from '../src/lib/approval.js'
 
 const agent = { id: 'agent-1' }
@@ -107,6 +109,33 @@ test('confirm approval text explains the target and stays localized', () => {
   assert.equal(text.displayReason.en, text.reason)
   assert.match(text.displayReason.zh, /deploy/)
   assert.match(text.displayReason.zh, /180 秒/)
+})
+
+test('register approval text shows target, identity, whitelist and preview', () => {
+  const sha = 'a'.repeat(64)
+  const text = registerApprovalText({
+    project: 'demo',
+    payload: { name: 'deploy', run_as: 'root', timeout_sec: 180, confirm: true, allowed: ['git'], expect_sha256: sha },
+    target: '/opt/dsh/projects/demo/deploy.sh',
+    preview: '#!/bin/bash\necho hi',
+  })
+  assert.match(text.reason, /Register "deploy"/)
+  assert.match(text.reason, /root/)
+  assert.match(text.reason, /allow-list git/)
+  assert.match(text.reason, /confirm every run/)
+  assert.match(text.reason, new RegExp(sha))
+  assert.doesNotMatch(text.reason, /echo hi/)
+  assert.match(text.displayReason.en, /script preview/)
+  assert.match(text.displayReason.en, /echo hi/)
+  assert.match(text.displayReason.zh, /脚本预览/)
+  assert.match(text.displayReason.zh, /root/)
+})
+
+test('remove approval text names the script to delete', () => {
+  const text = removeApprovalText({ project: 'demo', name: 'deploy', script: '/opt/dsh/projects/demo/deploy.sh' })
+  assert.match(text.reason, /Remove "deploy"/)
+  assert.match(text.reason, /deploy\.sh/)
+  assert.match(text.displayReason.zh, /deploy/)
 })
 
 test('confirm approval text carries the argument and the root identity', () => {
