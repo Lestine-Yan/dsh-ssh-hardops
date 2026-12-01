@@ -22,10 +22,10 @@ function approverReturning(outcome) {
 
 test('allowed-once is the only grant and carries the full request', async () => {
   const approver = approverReturning('allowed-once')
-  const result = await askApproval(approver, { agent, callId, signal, toolName: 'ssh_capability', reason: 'r', displayReason: { en: 'e', zh: 'z' } })
+  const result = await askApproval(approver, { agent, callId, signal, toolName: 'ssh_project_run', reason: 'r', displayReason: { en: 'e', zh: 'z' } })
   assert.equal(result.outcome, 'allowed-once')
   assert.equal(result.note, undefined)
-  assert.deepEqual(approver.seen, [{ agent, toolName: 'ssh_capability', callId, reason: 'r', displayReason: { en: 'e', zh: 'z' }, signal }])
+  assert.deepEqual(approver.seen, [{ agent, toolName: 'ssh_project_run', callId, reason: 'r', displayReason: { en: 'e', zh: 'z' }, signal }])
 })
 
 test('optional request fields are omitted instead of serialized as undefined', async () => {
@@ -36,7 +36,7 @@ test('optional request fields are omitted instead of serialized as undefined', a
 
 for (const outcome of ['rejected', 'cancelled', 'unavailable']) {
   test(outcome + ' is returned verbatim', async () => {
-    const result = await askApproval(approverReturning(outcome), { agent, toolName: 'ssh_capability' })
+    const result = await askApproval(approverReturning(outcome), { agent, toolName: 'ssh_project_run' })
     assert.equal(result.outcome, outcome)
   })
 }
@@ -49,14 +49,14 @@ test('a denial result always carries an explanation, even without a requester no
 })
 
 test('an outcome outside the closed vocabulary fails closed to unavailable', async () => {
-  const result = await askApproval(approverReturning('allowed'), { agent, toolName: 'ssh_capability' })
+  const result = await askApproval(approverReturning('allowed'), { agent, toolName: 'ssh_project_run' })
   assert.equal(result.outcome, 'unavailable')
   assert.match(result.note, /closed vocabulary/)
 })
 
 test('a missing approval service fails closed without asking anyone', async () => {
   for (const approver of [undefined, null, {}, { request: 'nope' }]) {
-    const result = await askApproval(approver, { agent, toolName: 'ssh_capability' })
+    const result = await askApproval(approver, { agent, toolName: 'ssh_project_run' })
     assert.equal(result.outcome, 'unavailable')
     assert.match(result.note, /no DSH approval answerer/)
   }
@@ -64,7 +64,7 @@ test('a missing approval service fails closed without asking anyone', async () =
 
 test('a call without an agent fails closed', async () => {
   const approver = approverReturning('allowed-once')
-  const result = await askApproval(approver, { toolName: 'ssh_capability' })
+  const result = await askApproval(approver, { toolName: 'ssh_project_run' })
   assert.equal(result.outcome, 'unavailable')
   assert.match(result.note, /no agent/)
   assert.equal(approver.seen.length, 0)
@@ -74,14 +74,14 @@ test('an already aborted signal is cancelled without asking', async () => {
   const approver = approverReturning('allowed-once')
   const controller = new AbortController()
   controller.abort()
-  const result = await askApproval(approver, { agent, signal: controller.signal, toolName: 'ssh_capability' })
+  const result = await askApproval(approver, { agent, signal: controller.signal, toolName: 'ssh_project_run' })
   assert.equal(result.outcome, 'cancelled')
   assert.equal(approver.seen.length, 0)
 })
 
 test('a throwing approval service fails closed', async () => {
   const approver = { request: async () => { throw new Error('boom') } }
-  const result = await askApproval(approver, { agent, toolName: 'ssh_capability' })
+  const result = await askApproval(approver, { agent, toolName: 'ssh_project_run' })
   assert.equal(result.outcome, 'unavailable')
   assert.match(result.note, /failed before it produced an outcome/)
 })
