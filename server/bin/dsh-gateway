@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# dsh-gateway —— guard 入口：接受 "<action> [--lines N]" 或 "cap <capability> <arg>"。
+# dsh-gateway —— guard 入口：接受 "<action> [--lines N]"、"cap <capability> <arg>" 或 "describe"。
+# describe 是保留命令：只读取 manifest 元数据，供插件判断哪些动作需要人工审批。
 # authorized_keys: command="/opt/dsh/bin/dsh-gateway <project>",restrict,no-pty ...
 import os
 import re
@@ -33,17 +34,21 @@ def main():
         die("sudo not found", 69)
 
     argv = None
-    m = CAP_RE.match(raw)
-    if m:
-        argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", "--cap", project, m.group(1), m.group(2)]
+    if raw == "describe":
+        # 保留命令：manifest 里同名的 action 不可达。
+        argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", "--describe", project]
     else:
-        m2 = CMD_RE.match(raw)
-        if not m2:
-            die("invalid command syntax")
-        action, lines = m2.group(1), m2.group(2)
-        argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", project, action]
-        if lines:
-            argv += ["--lines", lines]
+        m = CAP_RE.match(raw)
+        if m:
+            argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", "--cap", project, m.group(1), m.group(2)]
+        else:
+            m2 = CMD_RE.match(raw)
+            if not m2:
+                die("invalid command syntax")
+            action, lines = m2.group(1), m2.group(2)
+            argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", project, action]
+            if lines:
+                argv += ["--lines", lines]
 
     os.environ.pop("SSH_ORIGINAL_COMMAND", None)
     os.execv(sudo, argv)

@@ -2,6 +2,7 @@
 # dsh-run —— 特权动作守卫：校验 manifest / 脚本哈希 / 切服务用户 / 审计。
 # 安装位置：/opt/dsh/bin/dsh-run  (root:root 0755)
 # 调用：sudo -n /opt/dsh/bin/dsh-run <project> <action> [--lines N]
+#       sudo -n /opt/dsh/bin/dsh-run --describe <project>   （只读：输出 manifest 元数据，不执行脚本、不写审计）
 # 输出：stdout 一行 JSON（插件解析），退出码透传脚本结果。
 import hashlib
 import json
@@ -49,11 +50,60 @@ def redact(text):
     return text
 
 
+def describe(project):
+    """只读 describe：输出 manifest 的动作与能力元数据，供插件判断是否需要人工审批。
+
+    不解析脚本、不算哈希、不执行、不写审计；脚本只输出相对名，不输出绝对路径与 sha256。
+    """
+    if not PROJ_RE.match(project):
+        out({"ok": False, "error": "invalid project"}, 64)
+    manifest_path = os.path.join(BASE, project, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        out({"ok": False, "error": "manifest not found"}, 66)
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError) as exc:
+        out({"ok": False, "error": "invalid manifest: " + str(exc)}, 66)
+
+    actions = {}
+    for name, spec in (manifest.get("actions") or {}).items():
+        if not ACTION_RE.match(str(name)) or not isinstance(spec, dict):
+            continue
+        actions[name] = {
+            "script": os.path.basename(str(spec.get("script") or "")),
+            "confirm": bool(spec.get("confirm", True)),
+            "timeout_sec": int(spec.get("timeout_sec") or 120),
+        }
+
+    capabilities = {}
+    for name, spec in (manifest.get("capabilities") or {}).items():
+        if not ACTION_RE.match(str(name)) or not isinstance(spec, dict):
+            continue
+        capabilities[name] = {
+            "allowed": [str(x) for x in (spec.get("allowed") or [])],
+            "timeout_sec": int(spec.get("timeout_sec") or 120),
+            "run_as": "root" if (spec.get("run_as") or "service_user") == "root" else "service_user",
+        }
+
+    out({
+        "ok": True,
+        "project": project,
+        "service_user": manifest.get("service_user") or "",
+        "root": (manifest.get("paths") or {}).get("root") or "",
+        "actions": actions,
+        "capabilities": capabilities,
+    })
+
+
 def main():
     if os.geteuid() != 0:
         out({"ok": False, "error": "dsh-run must run as root (use sudo)"}, 77)
 
     args = [a for a in sys.argv[1:]]
+    if args and args[0] == "--describe":
+        describe(args[1] if len(args) > 1 else "")
+        return
     cap_mode = False
     cap_arg = None
     if args and args[0] == "--cap":
