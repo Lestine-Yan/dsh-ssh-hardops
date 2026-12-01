@@ -97,3 +97,13 @@ export function removeApprovalText({ project, name, script }) {
   const zh = '从项目「' + project + '」移除动作「' + name + '」' + (target === '' ? '' : '并删除已安装脚本 ' + target) + '。'
   return { reason: en, displayReason: { en, zh } }
 }
+
+// 提权是每次都要人点头的动作：提示里必须出现命令原文与理由。
+export function execApprovalText({ project, command, justification }) {
+  const shown = command.length > 1500 ? command.slice(0, 1500) + '…（已截断）' : command
+  const why = justification === undefined || justification === '' ? '' : ' Reason: ' + justification + '.'
+  const whyZh = justification === undefined || justification === '' ? '' : '理由：' + justification + '。'
+  const en = 'Run as root on project "' + project + '", outside the project sandbox. Command:\n' + shown + '\n' + why
+  const zh = '在项目「' + project + '」上以 root 身份、跳过项目沙箱执行命令：\n' + shown + '\n' + whyZh
+  return { reason: en.slice(0, 2000), displayReason: { en, zh } }
+}

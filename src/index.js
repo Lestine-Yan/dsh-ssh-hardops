@@ -5,8 +5,9 @@ import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { Pool, getProject, profilesPath, redact } from './lib/ssh.js'
 import { ACTION_RE, ARG_RE } from './lib/names.js'
-import { askApproval, denialResult, actionApprovalText, registerApprovalText, removeApprovalText } from './lib/approval.js'
-import { runCommand, adminCommand, DESCRIBE_COMMAND } from './lib/guard-commands.js'
+import { askApproval, denialResult, actionApprovalText, registerApprovalText, removeApprovalText, execApprovalText } from './lib/approval.js'
+import { runCommand, adminCommand, execRootCommand, DESCRIBE_COMMAND } from './lib/guard-commands.js'
+import { execRootPayload, validateEscalationArgs } from './lib/escalation.js'
 import { MAX_SOURCE_BYTES, parseAllowed, registerPayload, removePayload } from './lib/manifest-ops.js'
 import { createManifestReader } from './lib/describe.js'
 import { lookup, checkArgument, needsConfirm } from './lib/gate.js'
@@ -19,6 +20,8 @@ export const Config = Schema.object({
   requireStrongSandbox: Schema.boolean().default(true),
   outputMaxBytes: Schema.number().default(32768),
   describeTtlSec: Schema.number().default(60),
+  rootExec: Schema.string().default('approve'),
+  rootExecMaxTimeoutSec: Schema.number().default(600),
   uploadRoots: Schema.array(Schema.string()).default([]),
   auditRetentionDays: Schema.number().default(30),
 })
@@ -65,6 +68,8 @@ export function apply(ctx, config) {
     return parsed
   }
   const manifests = createManifestReader({ readManifest, ttlSec: config.describeTtlSec })
+  // 配置为 disabled 时不声明提权参数：与 DSH「组合不提供该能力就不给字段」一致。
+  const rootExecEnabled = String(config.rootExec || 'approve') !== 'disabled'
 
   // 元数据不可得时返回 null：执行路径会跳过本地校验，改由守卫按 manifest 判定。
   const manifestOf = async (project) => {
@@ -120,17 +125,54 @@ export function apply(ctx, config) {
 
   ctx.tools.register(defineTool({
     name: 'ssh_exec',
-    description: 'Run a command inside the project remote sandbox (bwrap workspace-write). Returns exit code and output.',
+    description: 'Run a command on the project host. By default it runs inside the bwrap sandbox (workspace-write). Requesting sandbox_permissions "root" runs it as root outside the sandbox and asks the DSH user for approval on every call.',
     parameters: {
       project: { type: 'string', required: true, description: 'Project id' },
-      command: { type: 'string', required: true, description: 'Shell command, executed as bash -c inside the sandbox' },
+      command: { type: 'string', required: true, description: 'Shell command, executed as bash -c' },
       timeoutMs: { type: 'number', description: 'Timeout in ms (default 60000)' },
+      ...rootExecEnabled ? {
+        sandbox_permissions: { type: 'string', description: 'Omit or "sandbox" for the project sandbox; "root" runs as root outside the sandbox and requires approval every time.' },
+        justification: { type: 'string', description: 'Required with sandbox_permissions "root": one sentence for the user explaining why this command needs root.' },
+      } : {},
     },
     output: textOut(),
-    async execute(args) {
+    async execute(args, call) {
       try {
-        const r = await exec(args.project, args.command, args.timeoutMs)
-        return enc({ ok: !r.timedOut && r.exitCode === 0, exitCode: r.exitCode, timedOut: r.timedOut, truncated: r.truncated, durationMs: r.durationMs, stdout: redact(r.stdout), stderr: redact(r.stderr) })
+        if (!rootExecEnabled && (args.sandbox_permissions !== undefined || args.justification !== undefined)) {
+          throw new Error('sandbox_permissions and justification are not available in this composition (root exec is disabled)')
+        }
+        const escalation = validateEscalationArgs(args.sandbox_permissions, args.justification)
+        if (!escalation.escalate) {
+          const r = await exec(args.project, args.command, args.timeoutMs)
+          return enc({ ok: !r.timedOut && r.exitCode === 0, elevated: false, exitCode: r.exitCode, timedOut: r.timedOut, truncated: r.truncated, durationMs: r.durationMs, stdout: redact(r.stdout), stderr: redact(r.stderr) })
+        }
+        if (!getProject(config.profilesPath, args.project).guardKeyPath) throw new Error('profile has no guardKeyPath')
+        const payload = execRootPayload({ command: args.command, timeoutMs: args.timeoutMs, justification: escalation.justification, maxSec: config.rootExecMaxTimeoutSec })
+        const decision = await askApproval(ctx.get('approval'), {
+          agent: call.agent,
+          callId: call.callId,
+          signal: call.signal,
+          toolName: 'ssh_exec',
+          ...execApprovalText({ project: args.project, command: args.command, justification: escalation.justification }),
+        })
+        if (decision.outcome !== 'allowed-once') {
+          return enc(denialResult(decision.outcome, { project: args.project, elevated: true, note: decision.note }))
+        }
+        if (call.signal.aborted) {
+          return enc(denialResult('cancelled', { project: args.project, elevated: true, note: 'the call was cancelled before the guard ran; nothing was executed' }))
+        }
+        const waitMs = (payload.timeout_sec + 10) * 1000
+        const r = await guardExec(args.project, execRootCommand(), waitMs, JSON.stringify(payload))
+        let parsed = null
+        try { parsed = JSON.parse(r.stdout) } catch { parsed = null }
+        if (parsed === null) throw new Error('guard exec-root failed: exit ' + r.exitCode + ' ' + String(redact(r.stderr)).trim().slice(0, 200))
+        return enc({
+          ok: parsed.ok === true, elevated: true, approval: 'allowed-once',
+          project: args.project, exitCode: parsed.exit, timedOut: parsed.timed_out === true,
+          truncated: parsed.truncated === true, durationMs: parsed.duration_ms,
+          stdout: redact(String(parsed.stdout || '')), stderr: redact(String(parsed.stderr || '')),
+          auditId: parsed.audit_id,
+        })
       } catch (e) {
         return enc({ ok: false, error: e.message })
       }

@@ -5,6 +5,7 @@ import {
   actionApprovalText,
   registerApprovalText,
   removeApprovalText,
+  execApprovalText,
 } from '../src/lib/approval.js'
 
 const agent = { id: 'agent-1' }
@@ -129,6 +130,22 @@ test('register approval text shows target, identity, whitelist and preview', () 
   assert.match(text.displayReason.en, /echo hi/)
   assert.match(text.displayReason.zh, /脚本预览/)
   assert.match(text.displayReason.zh, /root/)
+})
+
+test('exec approval text shows the command and the reason', () => {
+  const text = execApprovalText({ project: 'demo', command: 'id -u', justification: 'probe identity' })
+  assert.match(text.reason, /root/)
+  assert.match(text.reason, /id -u/)
+  assert.match(text.reason, /probe identity/)
+  assert.match(text.displayReason.zh, /root/)
+  assert.match(text.displayReason.zh, /id -u/)
+  assert.match(text.displayReason.zh, /probe identity/)
+})
+
+test('exec approval text truncates a huge command', () => {
+  const text = execApprovalText({ project: 'demo', command: 'x'.repeat(3000) })
+  assert.match(text.displayReason.en, /truncated|已截断/)
+  assert.ok(text.reason.length <= 2000)
 })
 
 test('remove approval text names the script to delete', () => {

@@ -6,6 +6,10 @@ export function adminCommand(verb) {
   return 'admin ' + verb
 }
 
+export function execRootCommand() {
+  return 'exec-root'
+}
+
 export function runCommand(action, { arg, lines } = {}) {
   let command = action
   if (arg !== undefined && arg !== null && arg !== '') command += ' --arg ' + arg
