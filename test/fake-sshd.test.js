@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildArgs, redact } from '../lib/ssh.js'
+import { buildArgs, redact } from '../src/lib/ssh.js'
 
 test('buildArgs pins key, port and no prompts', () => {
   const args = buildArgs({ host: 'example.com', user: 'dshagent', keyPath: 'C:/k', port: 2222 }, 'id')

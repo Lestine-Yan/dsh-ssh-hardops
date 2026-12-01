@@ -6,9 +6,9 @@
 
 ## Project Structure & Module Organization
 
-- `index.js`：插件入口，`apply()` 注册七个工具，`Config` 定义插件参数。
-- `lib/`：共享逻辑。`ssh.js` 负责 profiles 加载、ssh 参数拼装、进程池与输出脱敏；`approvals.js` 负责审批记录的创建、读取与状态迁移。
-- `cli/`：`dsh-ssh-approve` 人工审批 CLI，只能在 TTY 中运行。
+- `src/index.js`：插件入口，`apply()` 注册七个工具，`Config` 定义插件参数。
+- `src/lib/`：共享逻辑。`ssh.js` 负责 profiles 加载、ssh 参数拼装、进程池与输出脱敏；`approvals.js` 负责审批记录的创建、读取与状态迁移。
+- `src/cli/`：`dsh-ssh-approve` 人工审批 CLI，只能在 TTY 中运行。
 - `scripts/`：`security-check.mjs` 是实时边界回归，`dsh-probe.sh` 是目标主机只读环境探针。
 - `test/`：离线单元测试与服务端冒烟脚本。
 - `server/`：服务端组件。`bin/dsh-enter` 进入 bwrap，`bin/dsh-gateway` 解析 guard 命令，`bin/dsh-run` 是 root 守卫；其余为安装与登记脚本，`sudoers.d/dsh-run` 是唯一 sudo 放行规则。
@@ -23,7 +23,7 @@ npm test                                      # node --test，离线单测
 npm run check:security -- <project>           # 实时边界回归，需要 profiles 与目标主机
 npm run pack:check                            # npm pack --dry-run，检查 files 白名单
 node test/fake-sshd.test.js                   # 受限沙箱下绕过子进程隔离，直接跑单测
-node --check index.js                         # 单文件语法检查
+node --check src/index.js                     # 单文件语法检查
 ```
 
 修改工具、参数或 manifest 字段后，至少运行 `npm test` 与 `node --check`。涉及远端行为的改动需要在测试项目上运行 `security-check`。
@@ -33,8 +33,8 @@ node --check index.js                         # 单文件语法检查
 工具调用链：
 
 ```text
-index.js tool
-  → lib/ssh.js Pool.exec
+src/index.js tool
+  → src/lib/ssh.js Pool.exec
   → 系统 ssh 客户端
   → 目标主机 authorized_keys forced command
       → dsh-enter <project>   普通命令，进入 bwrap
@@ -48,7 +48,7 @@ index.js tool
 
 ## Coding Style & Naming Conventions
 
-- 使用 ESM（`import` / `export`），2 空格缩进，单引号，不写行尾分号，与现有 `index.js`、`lib/` 保持一致。
+- 使用 ESM（`import` / `export`），2 空格缩进，单引号，不写行尾分号，与现有 `src/index.js`、`src/lib/` 保持一致。
 - 工具名为 snake_case 且以 `ssh_` 前缀开头；文件名为小写，多个单词用短横或直接拼接；函数与变量用 camelCase。
 - 命令与文件路径在文案中使用反引号包裹；文档中的命令块标注语言。
 - 注释可以使用中文，但只解释不直观的边界条件与安全原因。

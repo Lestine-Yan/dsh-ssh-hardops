@@ -15,9 +15,9 @@ dsh-ssh-hardops 是 DeepSeek Harness 的 SSH 运维插件。本插件把远程�
 ## 仓库结构
 
 ```text
-index.js          apply()：向 Harness 注册七个工具
-lib/              传输、profiles、审批记录、输出脱敏
-cli/              dsh-ssh-approve：人工审批 CLI
+src/index.js      apply()：向 Harness 注册七个工具
+src/lib/          传输、profiles、审批记录、输出脱敏
+src/cli/          dsh-ssh-approve：人工审批 CLI
 scripts/          security-check.mjs 边界回归、dsh-probe.sh 只读环境探针
 test/             离线单测与服务端冒烟脚本
 server/           dsh-enter、dsh-run、dsh-gateway、sudoers、安装与登记脚本
@@ -30,7 +30,7 @@ cordis.patch.yml  DSH 插件注册补丁
 
 ```text
 Harness tool
-  → lib/ssh.js Pool.exec
+  → src/lib/ssh.js Pool.exec
   → 系统 ssh 客户端
   → 目标主机 authorized_keys 的 forced command
       → dsh-enter <project>   （普通项目命令，进入 bwrap）

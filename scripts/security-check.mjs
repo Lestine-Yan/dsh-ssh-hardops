@@ -4,7 +4,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { Pool, loadProfiles } from '../lib/ssh.js'
+import { Pool, loadProfiles } from '../src/lib/ssh.js'
 
 const project = process.argv[2]
 const profilesPath = process.argv[3] || path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'dsh-ssh', 'profiles.json')

@@ -6,9 +6,9 @@
   "author": "Lestine Yan",
   "keywords": ["dsh", "deepseek-harness", "ssh", "sandbox", "bubblewrap", "ops"],
   "type": "module",
-  "main": "index.js",
-  "bin": { "dsh-ssh-approve": "cli/approve.js" },
-  "files": ["index.js", "lib", "cli", "scripts", "cordis.patch.yml", "server", "templates", "README.md"],
+  "main": "src/index.js",
+  "bin": { "dsh-ssh-approve": "src/cli/approve.js" },
+  "files": ["src", "scripts", "cordis.patch.yml", "server", "templates", "README.md"],
   "engines": { "node": ">=22" },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
