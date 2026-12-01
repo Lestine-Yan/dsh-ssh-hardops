@@ -3,7 +3,11 @@ import path from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { Pool, getProject, profilesPath, redact } from './lib/ssh.js'
-import { createRequest, readRequest, isExpired, markExecuted, CAPABILITIES } from './lib/approvals.js'
+import { CAPABILITIES, ACTION_RE } from './lib/capabilities.js'
+import { askApproval, denialResult, actionApprovalText, capabilityApprovalText } from './lib/approval.js'
+import { actionCommand, capabilityCommand, DESCRIBE_COMMAND } from './lib/guard-commands.js'
+import { createManifestReader } from './lib/describe.js'
+import { decideAction, decideCapability } from './lib/gate.js'
 
 export const name = 'dsh-ssh-hardops'
 export const inject = ['tools']
@@ -12,7 +16,7 @@ export const Config = Schema.object({
   profilesPath: Schema.string().default(''),
   requireStrongSandbox: Schema.boolean().default(true),
   outputMaxBytes: Schema.number().default(32768),
-  approvalTtlSec: Schema.number().default(300),
+  describeTtlSec: Schema.number().default(60),
   uploadRoots: Schema.array(Schema.string()).default([]),
   auditRetentionDays: Schema.number().default(30),
 })
@@ -37,6 +41,38 @@ export function apply(ctx, config) {
   const exec = async (project, command, timeoutMs) => {
     const profile = getProject(config.profilesPath, project)
     return await pool.exec(project, profile, command, { timeoutMs, maxBytes })
+  }
+
+  // guard 通道：项目密钥进不了 dsh-gateway，只有 guard 密钥能触发 action 与 capability。
+  const guardExec = async (project, command, timeoutMs) => {
+    const profile = getProject(config.profilesPath, project)
+    if (!profile.guardKeyPath) throw new Error('profile has no guardKeyPath')
+    const guardProfile = { ...profile, keyPath: profile.guardKeyPath }
+    const timeout = timeoutMs === undefined ? (profile.guardTimeoutMs || 300000) : timeoutMs
+    return await pool.exec(project + ':guard', guardProfile, command, { timeoutMs: timeout, maxBytes })
+  }
+
+  const readManifest = async (project) => {
+    const r = await guardExec(project, DESCRIBE_COMMAND, 20000)
+    let parsed = null
+    try { parsed = JSON.parse(r.stdout) } catch { parsed = null }
+    if (!parsed || parsed.ok !== true) {
+      const detail = parsed && parsed.error ? String(parsed.error) : ('exit ' + r.exitCode + ' ' + String(redact(r.stderr)).trim())
+      throw new Error('manifest describe failed: ' + detail.slice(0, 200))
+    }
+    return parsed
+  }
+  const manifests = createManifestReader({ readManifest, ttlSec: config.describeTtlSec })
+
+  // 元数据不可得时返回 null：门禁据此向"要审批"退化，而不是跳过审批。
+  const manifestOf = async (project) => {
+    try { return await manifests.get(project) } catch { return null }
+  }
+
+  const manifestSpec = (spec, group, name) => {
+    if (spec === null || spec === undefined) return undefined
+    const entries = spec[group]
+    return entries === undefined || entries === null ? undefined : entries[name]
   }
 
   ctx.tools.register(defineTool({
@@ -134,28 +170,47 @@ export function apply(ctx, config) {
 
   ctx.tools.register(defineTool({
     name: 'ssh_project_run',
-    description: 'Run a project action through the root-owned guard (dsh-run) via dsh-gateway. Actions are declared in the server manifest.',
+    description: 'Run a project action through the root-owned guard (dsh-run) via dsh-gateway. Actions the server manifest marks as confirm require DSH user approval before anything executes.',
     parameters: {
       project: { type: 'string', required: true, description: 'Project id' },
       action: { type: 'string', required: true, description: 'Action name declared in the project manifest' },
       lines: { type: 'number', description: 'For logs: number of lines (1-1000)' },
     },
     output: textOut(),
-    async execute(args) {
+    async execute(args, call) {
       try {
-        if (!/^[a-z][a-z0-9_-]{0,31}$/.test(args.action)) throw new Error('invalid action')
-        const profile = getProject(config.profilesPath, args.project)
-        if (!profile.guardKeyPath) throw new Error('profile has no guardKeyPath')
-        const cmd = args.lines && args.action === 'logs'
-          ? args.action + ' --lines ' + Math.min(Math.max(1, Math.floor(args.lines)), 1000)
-          : args.action
-        const guardProfile = { ...profile, keyPath: profile.guardKeyPath }
-        const r = await pool.exec(args.project + ':guard', guardProfile, cmd, { timeoutMs: profile.guardTimeoutMs || 300000, maxBytes })
+        if (!ACTION_RE.test(String(args.action || ''))) throw new Error('invalid action')
+        // profile 缺 guard 密钥时先失败，避免为一个注定无法执行的调用弹审批。
+        if (!getProject(config.profilesPath, args.project).guardKeyPath) throw new Error('profile has no guardKeyPath')
+        const spec = await manifestOf(args.project)
+        const gate = decideAction(spec, args.action)
+        if (gate.kind === 'deny') {
+          return enc({ ok: false, status: 'denied', project: args.project, action: args.action, error: gate.reason })
+        }
+        let approval = 'not-required'
+        if (gate.kind === 'ask') {
+          const decision = await askApproval(ctx.get('approval'), {
+            agent: call.agent,
+            callId: call.callId,
+            signal: call.signal,
+            toolName: 'ssh_project_run',
+            ...actionApprovalText({ project: args.project, action: args.action, spec: manifestSpec(spec, 'actions', args.action) }),
+          })
+          if (decision.outcome !== 'allowed-once') {
+            return enc(denialResult(decision.outcome, { project: args.project, action: args.action, note: decision.note }))
+          }
+          if (call.signal.aborted) {
+            return enc(denialResult('cancelled', { project: args.project, action: args.action, note: 'the call was cancelled before the guard ran; nothing was executed' }))
+          }
+          approval = 'allowed-once'
+        }
+        const r = await guardExec(args.project, actionCommand(args.action, args.lines))
         let parsed = null
         try { parsed = JSON.parse(r.stdout) } catch { parsed = null }
+        if (r.exitCode === 65) manifests.invalidate(args.project)
         const ok = parsed ? r.exitCode === 0 && parsed.ok === true : r.exitCode === 0
         return enc({
-          ok, exitCode: r.exitCode, timedOut: r.timedOut, result: parsed,
+          ok, exitCode: r.exitCode, timedOut: r.timedOut, approval, result: parsed,
           raw: parsed ? undefined : redact(r.stdout).slice(0, 4000),
           stderr: redact(r.stderr).trim().slice(0, 2000),
         })
@@ -210,53 +265,45 @@ export function apply(ctx, config) {
 
   ctx.tools.register(defineTool({
     name: 'ssh_capability',
-    description: 'Request an out-of-workspace capability (install_package, script_read, read_other_project) or poll/execute an approved request. Requires human approval via the dsh-ssh-approve CLI.',
+    description: 'Request one out-of-workspace capability (' + CAPABILITIES.join(', ') + ') and run it only after the DSH user approves this call. The argument must be whitelisted in the server manifest.',
     parameters: {
       project: { type: 'string', required: true, description: 'Project id' },
-      capability: { type: 'string', description: 'One of: install_package, script_read, read_other_project' },
-      arg: { type: 'string', description: 'Capability argument (package name / script name); must be whitelisted server-side' },
-      requestId: { type: 'string', description: 'Existing request id to poll or execute' },
+      capability: { type: 'string', required: true, description: 'One of: ' + CAPABILITIES.join(', ') },
+      arg: { type: 'string', required: true, description: 'Capability argument (package name / script name); must be whitelisted server-side' },
     },
     output: textOut(),
-    async execute(args) {
+    async execute(args, call) {
       try {
-        if (args.requestId) {
-          const req = readRequest(args.requestId)
-          if (req.status === 'executed') return enc({ ok: !!(req.result && req.result.ok), status: 'executed', requestId: req.id, result: req.result })
-          if (req.status === 'denied') return enc({ ok: false, status: 'denied', requestId: req.id })
-          if (req.status === 'pending') {
-            if (isExpired(req)) return enc({ ok: false, status: 'expired', requestId: req.id })
-            return enc({ ok: false, status: 'pending', requestId: req.id, expiresAt: req.expiresAt, note: 'waiting for human approval' })
-          }
-          if (req.status === 'approved') {
-            if (isExpired(req)) return enc({ ok: false, status: 'expired', requestId: req.id, note: 'approved but expired' })
-            const profile = getProject(config.profilesPath, req.project)
-            if (!profile.guardKeyPath) throw new Error('profile has no guardKeyPath')
-            const cmd = 'cap ' + req.capability + ' ' + req.arg
-            const r = await pool.exec(req.project + ':guard', { ...profile, keyPath: profile.guardKeyPath }, cmd, { timeoutMs: profile.guardTimeoutMs || 300000, maxBytes })
-            let parsed = null
-            try { parsed = JSON.parse(r.stdout) } catch { parsed = null }
-            const ok = r.exitCode === 0 && !!(parsed && parsed.ok)
-            markExecuted(req.id, { ok, exitCode: r.exitCode, auditId: parsed && parsed.audit_id })
-            return enc({ ok, status: 'executed', requestId: req.id, exitCode: r.exitCode, result: parsed, stderr: redact(r.stderr).trim() })
-          }
-          throw new Error('unknown request status')
+        // profile 缺 guard 密钥时先失败，避免为一个注定无法执行的调用弹审批。
+        if (!getProject(config.profilesPath, args.project).guardKeyPath) throw new Error('profile has no guardKeyPath')
+        const spec = await manifestOf(args.project)
+        const gate = decideCapability(spec, args.capability, args.arg)
+        if (gate.kind === 'deny') {
+          return enc({ ok: false, status: 'denied', project: args.project, capability: args.capability, arg: args.arg, error: gate.reason })
         }
-        if (!CAPABILITIES.includes(args.capability)) throw new Error('unsupported capability')
-        if (!args.arg) throw new Error('missing arg')
-        const req = createRequest({
-          project: args.project,
-          capability: args.capability,
-          arg: args.arg,
-          ttlSec: config.approvalTtlSec || 300,
+        const decision = await askApproval(ctx.get('approval'), {
+          agent: call.agent,
+          callId: call.callId,
+          signal: call.signal,
+          toolName: 'ssh_capability',
+          ...capabilityApprovalText({ project: args.project, capability: args.capability, arg: args.arg, spec: manifestSpec(spec, 'capabilities', args.capability) }),
         })
+        if (decision.outcome !== 'allowed-once') {
+          return enc(denialResult(decision.outcome, { project: args.project, capability: args.capability, arg: args.arg, note: decision.note }))
+        }
+        if (call.signal.aborted) {
+          return enc(denialResult('cancelled', { project: args.project, capability: args.capability, arg: args.arg, note: 'the call was cancelled before the guard ran; nothing was executed' }))
+        }
+        const r = await guardExec(args.project, capabilityCommand(args.capability, args.arg))
+        let parsed = null
+        try { parsed = JSON.parse(r.stdout) } catch { parsed = null }
+        if (r.exitCode === 65) manifests.invalidate(args.project)
+        const ok = r.exitCode === 0 && !!(parsed && parsed.ok)
         return enc({
-          ok: false,
-          status: 'pending',
-          requestId: req.id,
-          expiresAt: req.expiresAt,
-          display: req.display,
-          note: 'Ask the human to run: dsh-ssh-approve approve ' + req.id,
+          ok, status: 'executed', approval: 'allowed-once',
+          project: args.project, capability: args.capability, arg: args.arg,
+          exitCode: r.exitCode, timedOut: r.timedOut, result: parsed,
+          stderr: redact(r.stderr).trim().slice(0, 2000),
         })
       } catch (e) {
         return enc({ ok: false, error: e.message })
