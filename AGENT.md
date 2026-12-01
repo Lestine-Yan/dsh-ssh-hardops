@@ -7,8 +7,7 @@
 ## Project Structure & Module Organization
 
 - `src/index.js`：插件入口，`apply()` 注册七个工具，`Config` 定义插件参数。
-- `src/lib/`：共享逻辑。`ssh.js` 负责 profiles 加载、ssh 参数拼装、进程池与输出脱敏；`approvals.js` 负责审批记录的创建、读取与状态迁移。
-- `src/cli/`：`dsh-ssh-approve` 人工审批 CLI，只能在 TTY 中运行。
+- `src/lib/`：共享逻辑。`ssh.js` 负责 profiles 加载、ssh 参数拼装、进程池与输出脱敏；`approval.js` 负责 DSH approval 请求与封闭 outcome 映射；`describe.js` 缓存 manifest 元数据；`gate.js` 决定某次调用是否需要审批；`guard-commands.js` 拼装 guard 命令；`capabilities.js` 存放动作名与能力参数的词法约束。
 - `scripts/`：`security-check.mjs` 是实时边界回归，`dsh-probe.sh` 是目标主机只读环境探针。
 - `test/`：离线单元测试与服务端冒烟脚本。
 - `server/`：服务端组件。`bin/dsh-enter` 进入 bwrap，`bin/dsh-gateway` 解析 guard 命令，`bin/dsh-run` 是 root 守卫；其余为安装与登记脚本，`sudoers.d/dsh-run` 是唯一 sudo 放行规则。
@@ -43,7 +42,7 @@ src/index.js tool
 
 - 普通命令只能在项目根内写入；路径遮蔽、同级目录遮蔽、`paths.protect` 由 `dsh-enter` 组装 bwrap 时完成。
 - 特权动作必须登记在 manifest 的 `actions` 或 `capabilities` 中；`dsh-run` 校验脚本属主、权限、sha256、参数白名单后执行。
-- 越界能力由 `ssh_capability` 创建请求，经 `dsh-ssh-approve` 人工批准后才执行。
+- 越界能力与 manifest 中 `confirm` 的动作由 Harness 的 `ctx.approval` 批准，只有 `allowed-once` 才执行。
 - 工具返回值统一为 JSON 字符串，失败也返回 JSON，不向 Harness 抛异常。
 
 ## Coding Style & Naming Conventions
@@ -67,7 +66,7 @@ src/index.js tool
 
 - 单元测试使用 Node.js 内置 `node:test` 与 `node:assert/strict`，放在 `test/`，文件名形如 `*.test.js`。
 - 测试必须离线、确定，不访问真实网络、不依赖真实主机或本地密钥。
-- 当前测试覆盖 ssh 参数拼装与输出脱敏；新增工具或解析逻辑时补充对应测试。
+- 当前测试覆盖 ssh 参数拼装、输出脱敏、approval outcome 映射、审批门禁与 manifest 缓存；新增工具或解析逻辑时补充对应测试。
 - 受限沙箱中 `node --test` 可能因子进程隔离报 `spawn EPERM`，此时直接执行测试文件。
 - `scripts/security-check.mjs` 需要 profiles 与可达的目标主机，不能在无网络环境运行；提交前不要把它作为唯一验证手段。
 
@@ -83,7 +82,7 @@ src/index.js tool
 - 不放宽 sudoers：只允许 `/opt/dsh/bin/dsh-run` 一个入口，不写通配。
 - 不绕过守卫校验：脚本属主、组/其他用户不可写、sha256、参数白名单、服务用户非 root 都是硬约束。
 - 不引入无沙箱回退：bwrap 缺失或 manifest 非法时必须失败关闭。
-- 审批只能由人工在 TTY 中完成；不要为审批 CLI 增加非交互式自动通过参数。
+- 审批只走 Harness 的 approval 通道（`ctx.approval`）：插件不得自行批准、缓存批准结果或提供跳过审批的参数；approval 服务缺失、调用没有 agent、outcome 不是 `allowed-once` 时必须拒绝执行。
 - 工具输出必须脱敏；新增输出字段时确认不会泄露私钥、token 或密码。
 - 真实配置保存在 `$DSH_HOME/dsh-ssh/` 下，不进入仓库。
 
