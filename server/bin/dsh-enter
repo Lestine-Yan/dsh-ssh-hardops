@@ -20,12 +20,69 @@ DEFAULT_MASK = [
     "/var/lib/mysql",
     "/opt/dsh",       # 脚本与 manifest：Agent 不可读
 ]
+# 文件遮蔽用的空文件：目录可以用 tmpfs，文件只能用它覆盖。
+# 放在 /opt/dsh 之外，否则会被自己的遮蔽规则盖住。
+EMPTY_FILE = "/usr/local/lib/dsh/empty"
+# 一旦遮蔽这些路径，会话本身就跑不起来，直接拒绝。
+CRITICAL_MASKS = {"/", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+                  "/proc", "/dev", "/sys", "/etc"}
 HOME = "/home/dshagent"
 
 
 def die(msg, code=64):
     sys.stderr.write("dsh-enter: " + msg + "\n")
     sys.exit(code)
+
+
+def warn(msg):
+    # 默认遮蔽清单里的路径并非所有主机都有，正常会话保持安静，排障时再输出。
+    if os.environ.get("DSH_DEBUG"):
+        sys.stderr.write("dsh-enter: " + msg + "\n")
+
+
+def resolve_mask(path, root):
+    """解析一条遮蔽配置，返回 (kind, realpath)；kind 为 dir 或 file。
+
+    缺失时：manifest 显式配置失败关闭，默认列表跳过并告警。
+    """
+    if not isinstance(path, str) or not path.startswith("/"):
+        die("mask path must be absolute: " + repr(path), 78)
+    if "\0" in path or ".." in path.split("/"):
+        die("invalid mask path: " + path, 78)
+    if not os.path.lexists(path):
+        warn("skip missing mask: " + path)
+        return None
+    p = os.path.realpath(path)
+    if not os.path.exists(p):
+        warn("skip missing mask: " + path)
+        return None
+    if p in CRITICAL_MASKS:
+        die("refusing to mask critical path: " + p, 78)
+    if p == root or root.startswith(p.rstrip("/") + "/"):
+        die("mask would hide the project root: " + p, 78)
+    return ("dir" if os.path.isdir(p) else "file", p)
+
+
+def build_masks(argv, entries, root):
+    """把遮蔽配置分类后追加到 bwrap 参数：目录 tmpfs，文件用空文件覆盖。"""
+    dirs, files, seen = [], [], set()
+    for path in entries:
+        r = resolve_mask(path, root)
+        if r is None or r[1] in seen:
+            continue
+        seen.add(r[1])
+        (dirs if r[0] == "dir" else files).append(r[1])
+    for d in dirs:
+        argv += ["--tmpfs", d]
+    masked = set(dirs)
+    for f in files:
+        if any(f == d or f.startswith(d + "/") for d in dirs):
+            continue
+        if not os.path.isfile(EMPTY_FILE):
+            die("mask helper missing: " + EMPTY_FILE, 78)
+        argv += ["--ro-bind", EMPTY_FILE, f]
+        masked.add(f)
+    return masked
 
 
 def main():
@@ -79,26 +136,45 @@ def main():
         if os.path.isdir(p):
             argv += ["--tmpfs", p]
 
-    # 4) 遮蔽敏感路径
-    masks = list(DEFAULT_MASK) + list(sandbox.get("mask") or [])
+    # 4) 遮蔽默认敏感路径与 manifest 中的额外路径；目录 tmpfs，文件空文件覆盖
+    entries = list(DEFAULT_MASK)
+    raw_masks = sandbox.get("mask") or []
+    if not isinstance(raw_masks, list):
+        die("sandbox.mask must be a list", 78)
+    for p in raw_masks:
+        entries.append(p)
+    # 5) 项目内保护路径（config/ data/ runtime/.env ...）
+    for rel in (manifest.get("paths") or {}).get("protect") or []:
+        if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in rel.split("/"):
+            die("invalid paths.protect entry: " + repr(rel), 78)
+        abs_path = os.path.join(root, rel)
+        resolved = os.path.realpath(abs_path)
+        if not resolved.startswith(root + os.sep):
+            die("paths.protect escapes project root: " + resolved, 78)
+        entries.append(abs_path)
+    masked = build_masks(argv, entries, root)
+
+    # 6) 兄弟站点遮蔽（跨项目读 = 看不见）；仍是目录级，同级文件需写入 sandbox.mask
     parent = os.path.dirname(root)
-    for p in masks:
-        if os.path.isdir(p):
-            argv += ["--tmpfs", p]
-    # 5) 兄弟站点遮蔽（跨项目读 = 看不见）
     if sandbox.get("mask_siblings", True):
         try:
             for name in os.listdir(parent):
                 sib = os.path.join(parent, name)
-                if sib != root and os.path.isdir(sib):
-                    argv += ["--tmpfs", sib]
+                if sib == root:
+                    continue
+                if os.path.islink(sib):
+                    warn("skip sibling symlink: " + sib)
+                    continue
+                real = os.path.realpath(sib)
+                if real in CRITICAL_MASKS:
+                    warn("skip critical sibling: " + real)
+                    continue
+                r = resolve_mask(sib, root)
+                if r is not None and r[0] == "dir" and r[1] not in masked:
+                    argv += ["--tmpfs", r[1]]
+                    masked.add(r[1])
         except OSError:
             pass
-    # 6) 项目内保护目录（config/ data/ ...）
-    for rel in (manifest.get("paths") or {}).get("protect") or []:
-        p = os.path.realpath(os.path.join(root, rel))
-        if p.startswith(root + os.sep) and os.path.isdir(p):
-            argv += ["--tmpfs", p]
 
     argv += ["--dev", "/dev", "--proc", "/proc"]
     argv += ["--unshare-all"]

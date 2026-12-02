@@ -37,6 +37,9 @@ install -d -m 0700 -o root -g root "$LOG_DIR"
 install -m 0755 -o root -g root "$SRC/bin/dsh-enter" "$PREFIX/bin/dsh-enter"
 install -m 0755 -o root -g root "$SRC/bin/dsh-run"   "$PREFIX/bin/dsh-run"
 install -m 0755 -o root -g root "$SRC/bin/dsh-gateway" "$PREFIX/bin/dsh-gateway"
+# 文件遮蔽用的空文件：目录用 tmpfs，文件只能用它覆盖；放在 /opt/dsh 之外避免被自身遮蔽。
+install -d -m 0755 -o root -g root /usr/local/lib/dsh
+install -m 0444 -o root -g root /dev/null /usr/local/lib/dsh/empty
 ln -sf "$PREFIX/bin/dsh-gateway" /usr/local/bin/dsh-gateway
 ln -sf "$PREFIX/bin/dsh-enter" /usr/local/bin/dsh-enter
 ln -sf "$PREFIX/bin/dsh-run"   /usr/local/bin/dsh-run
@@ -72,3 +75,6 @@ echo "验证："
 echo "     sudo /opt/dsh/bin/dsh-run <proj> status"
 echo
 echo "注意：每个项目一条密钥，command= 里写死项目 id；不要复用同一条密钥访问多个项目。"
+echo
+echo "安全：/etc/shadow 等敏感文件现在会被遮蔽为 0 字节；项目内的 config/ 等敏感目录"
+echo "      请写入 manifest 的 paths.protect，项目外的写入 sandbox.mask。"
