@@ -99,7 +99,7 @@ export function apply(ctx, config) {
     }
     const cap = Math.min(limit || maxBytes, 256 * 1024)
     const b64p = Buffer.from(full, 'utf8').toString('base64')
-    const cmd = "p=$(printf %s '" + b64p + "' | base64 -d); stat -c %s -- \"$p\"; head -c " + cap + " -- \"$p\" | base64 -w0"
+    const cmd = "p=$(printf %s '" + b64p + "' | base64 -d); stat -Lc %s -- \"$p\"; head -c " + cap + " -- \"$p\" | base64 -w0"
     const r = await exec(project, cmd, 20000)
     if (r.exitCode !== 0) throw new Error('read failed: ' + String(redact(r.stderr)).trim().slice(0, 200))
     const nl = r.stdout.indexOf('\n')
@@ -181,7 +181,7 @@ export function apply(ctx, config) {
 
   ctx.tools.register(defineTool({
     name: 'ssh_read',
-    description: 'Read a file inside the remote project root. Refuses protected paths (config, data, .env, keys).',
+    description: 'Read a file from the project host. The path is checked against the project root and the local protect list, but reads run in a sandbox that mounts the host filesystem read-only, so any file not masked by the project manifest is readable. Mask sensitive files via paths.protect or sandbox.mask.',
     parameters: {
       project: { type: 'string', required: true, description: 'Project id' },
       path: { type: 'string', required: true, description: 'Path relative to project root' },
@@ -200,7 +200,7 @@ export function apply(ctx, config) {
 
   ctx.tools.register(defineTool({
     name: 'ssh_doctor',
-    description: 'Verify the remote sandbox: identity, read-only root, masked panel, writable project root.',
+    description: 'Verify the remote sandbox: identity, read-only root, masked panel, masked file, writable project root.',
     parameters: { project: { type: 'string', required: true, description: 'Project id' } },
     output: textOut(),
     async execute(args) {
@@ -210,12 +210,13 @@ export function apply(ctx, config) {
           'echo id=$(id -un)',
           'echo escape=$( { echo x > /etc/passwd; } 2>&1 )',
           'echo panel=$(ls /www/server/panel 2>/dev/null | wc -l)',
+          'echo shadow=$(stat -c %s /etc/shadow 2>/dev/null || echo none)',
           'echo writable=$(touch "$DSH_PROJECT_ROOT/.dsh_doctor" 2>/dev/null && echo yes || echo no)',
           'rm -f "$DSH_PROJECT_ROOT/.dsh_doctor"',
         ].join('; ')
         const r = await exec(args.project, cmd, 20000)
         const raw = r.stdout.trim()
-        const ok = r.exitCode === 0 && /panel=0/.test(raw) && /writable=yes/.test(raw) && !/id=root/.test(raw)
+        const ok = r.exitCode === 0 && /panel=0/.test(raw) && /shadow=0/.test(raw) && /writable=yes/.test(raw) && !/id=root/.test(raw)
         return enc({ ok, raw, stderr: redact(r.stderr).trim() })
       } catch (e) {
         return enc({ ok: false, error: e.message })
