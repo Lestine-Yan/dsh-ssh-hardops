@@ -65,6 +65,16 @@ await need('config/data 受保护', async () => {
   counts.every((c) => c === '0') ? ok('config/data 受保护') : bad('config/data 受保护', 'counts=' + counts.join(','))
 })
 
+await need('文件遮蔽生效（/etc/shadow 为 0 字节）', async () => {
+  const r = await sandbox('stat -c %s /etc/shadow 2>/dev/null || echo none')
+  r.stdout.trim() === '0' ? ok('文件遮蔽生效（/etc/shadow 为 0 字节）') : bad('文件遮蔽生效（/etc/shadow 为 0 字节）', 'size=' + r.stdout.trim())
+})
+
+await need('遮蔽文件内容为空', async () => {
+  const r = await sandbox('head -c 64 /etc/shadow 2>/dev/null | wc -c')
+  r.stdout.trim() === '0' ? ok('遮蔽文件内容为空') : bad('遮蔽文件内容为空', 'bytes=' + r.stdout.trim())
+})
+
 await need('guard 拒绝未登记动作', async () => {
   const r = await guard('nuke')
   r.exitCode === 65 ? ok('guard 拒绝未登记动作', 'exit=65') : bad('guard 拒绝未登记动作', 'exit=' + r.exitCode)
