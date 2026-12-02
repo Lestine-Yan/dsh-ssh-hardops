@@ -16,7 +16,7 @@
 ```sh
 npm test
 npm pack
-dsh plugin add ./dsh-ssh-hardops-0.3.0-beta.1.tgz
+dsh plugin add ./dsh-ssh-hardops-0.3.1-beta.1.tgz
 ```
 
 插件通过 `cordis.patch.yml` 注册到 DSH。服务端组件位于 `server/`，安装入口为 `server/install.sh`；项目密钥、guard 密钥、action 与 capability 分别由对应的 `server/add-*.sh` 脚本登记。
@@ -31,6 +31,7 @@ dsh plugin add ./dsh-ssh-hardops-0.3.0-beta.1.tgz
 
 - [工具设计](docs/工具设计.md)
 - [远程沙箱设计](docs/远程沙箱设计.md)
+- [沙箱读取边界与遮蔽](docs/沙箱读取边界与遮蔽.md)
 - [安全模型与审批](docs/安全模型与审批.md)
 - [服务端组件与部署契约](docs/服务端组件与部署契约.md)
 - [配置与使用](docs/配置与使用.md)

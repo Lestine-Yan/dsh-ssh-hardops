@@ -40,7 +40,7 @@ src/index.js tool
       → dsh-gateway <project> action / capability，转 sudo dsh-run
 ```
 
-- 普通命令只能在项目根内写入；路径遮蔽、同级目录遮蔽、`paths.protect` 由 `dsh-enter` 组装 bwrap 时完成。
+- 普通命令只能在项目根内写入；读取不受项目根限制，敏感文件靠 manifest 的遮蔽配置防护。路径遮蔽、同级目录遮蔽、`paths.protect` 与 `sandbox.mask` 由 `dsh-enter` 组装 bwrap 时完成。
 - 执行与登记：manifest 是唯一信任根。`actions`（旧 `capabilities` 归一化合并）中的登记项由 `dsh-run` 校验脚本属主、权限、sha256、参数白名单后直接执行，不询问用户。
 - 只有三类操作经 Harness 的 `ctx.approval` 批准，且只有 `allowed-once` 才继续：登记/移除 manifest 条目、`ssh_exec` 的 root 提权、以及登记项显式声明的 `confirm: true`。
 - 工具返回值统一为 JSON 字符串，失败也返回 JSON，不向 Harness 抛异常。
@@ -86,6 +86,12 @@ src/index.js tool
 - 不得让"执行已登记项"重新变成审批点，也不得让"登记 manifest"绕过审批：前者是信任根，后者是信任事件。守卫侧不做审批判断，因此 guard 密钥的保管等级等同目标机 root。
 - 工具输出必须脱敏；新增输出字段时确认不会泄露私钥、token 或密码。
 - 真实配置保存在 `$DSH_HOME/dsh-ssh/` 下，不进入仓库。
+
+## 版本号约定
+
+- 发布版本写在 `package.json`，同步 `package-lock.json` 与文档中的安装示例。
+- 没有特别说明时，只递增最后一段数字（patch），例如 `0.3.0-beta.1` → `0.3.1-beta.1`。
+- beta 阶段保留 `-beta.N` 后缀；跨 patch 时 N 重置为 1，同一 patch 内递增。
 
 ## Beta Status
 
