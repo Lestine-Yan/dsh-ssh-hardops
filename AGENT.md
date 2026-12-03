@@ -7,10 +7,10 @@
 ## Project Structure & Module Organization
 
 - `src/index.js`：插件入口，`apply()` 注册九个工具，`Config` 定义插件参数。
-- `src/lib/`：共享逻辑。`ssh.js` 负责 profiles 加载、ssh 参数拼装、进程池（含 stdin payload）与输出脱敏；`approval.js` 负责 DSH approval 请求、封闭 outcome 映射与提示文案；`describe.js` 缓存 manifest 登记表；`gate.js` 查询登记表与参数白名单；`guard-commands.js` 拼装 guard 命令；`manifest-ops.js` 构造登记/移除 payload；`escalation.js` 校验提权参数；`names.js` 存放登记名与参数的词法约束。
+- `src/lib/`：共享逻辑。`ssh.js` 负责 profiles 加载、ssh/sftp 参数拼装、进程池（含 stdin payload 与 sftp 会话）与输出脱敏；`upload.js` 负责上传批处理、暂存名、摘要与校验命令；`approval.js` 负责 DSH approval 请求、封闭 outcome 映射与提示文案；`describe.js` 缓存 manifest 登记表；`gate.js` 查询登记表与参数白名单；`guard-commands.js` 拼装 guard 命令；`manifest-ops.js` 构造登记/移除 payload；`escalation.js` 校验提权参数；`names.js` 存放登记名与参数的词法约束。
 - `scripts/`：`security-check.mjs` 是实时边界回归，`dsh-probe.sh` 是目标主机只读环境探针。
 - `test/`：离线单元测试与服务端冒烟脚本。
-- `server/`：服务端组件。`bin/dsh-enter` 进入 bwrap，`bin/dsh-gateway` 解析 guard 命令，`bin/dsh-run` 是 root 守卫；其余为安装与登记脚本，`sudoers.d/dsh-run` 是唯一 sudo 放行规则。
+- `server/`：服务端组件。`bin/dsh-enter` 进入 bwrap，`bin/dsh-sftp` 提供只写 `.incoming` 的文件通道，`bin/dsh_sandbox.py` 是两者共用的 manifest 校验与遮蔽组装，`bin/dsh-gateway` 解析 guard 命令，`bin/dsh-run` 是 root 守卫；其余为安装与登记脚本，`sudoers.d/dsh-run` 是唯一 sudo 放行规则。
 - `templates/`：项目 manifest 与 `status.sh` 模板。
 - `docs/`：插件行为与设计说明，只放描述性文档。
 - `cordis.patch.yml`：DSH 插件注册补丁。
@@ -38,6 +38,7 @@ src/index.js tool
   → 目标主机 authorized_keys forced command
       → dsh-enter <project>   普通命令，进入 bwrap
       → dsh-gateway <project> action / capability，转 sudo dsh-run
+          → sftp 子系统请求时 exec dsh-sftp，只写项目根的 .incoming/
 ```
 
 - 普通命令只能在项目根内写入；读取不受项目根限制，敏感文件靠 manifest 的遮蔽配置防护。路径遮蔽、同级目录遮蔽、`paths.protect` 与 `sandbox.mask` 由 `dsh-enter` 组装 bwrap 时完成。
@@ -62,11 +63,17 @@ src/index.js tool
 - 根 `README.md` 只做概览与入口；细节写入 `docs/`，不要重复大段说明。
 - 文档中不出现真实主机名、域名、密钥路径、项目名或账号信息，示例使用通用占位符。
 
+## 版本号
+
+- 版本号写在 `package.json` 的 `version`，形如 `0.3.2-beta.1`；同时同步 `README.md` 的安装示例与 `docs/README.md` 的「当前发布版本」。
+- 没有明确要求版本号时，只递增最后一段：`0.3.2-beta.1` → `0.3.2-beta.2`。
+- 只有用户明确指定时，才改动主版本、次版本、修订号或预发布段。
+
 ## Testing Guidelines
 
 - 单元测试使用 Node.js 内置 `node:test` 与 `node:assert/strict`，放在 `test/`，文件名形如 `*.test.js`。
 - 测试必须离线、确定，不访问真实网络、不依赖真实主机或本地密钥。
-- 当前测试覆盖 ssh 参数拼装、输出脱敏、approval outcome 映射、登记表查询与参数白名单、manifest 缓存、登记 payload 与提权参数校验；新增工具或解析逻辑时补充对应测试。
+- 当前测试覆盖 ssh/sftp 参数拼装、输出脱敏、approval outcome 映射、登记表查询与参数白名单、manifest 缓存、登记 payload 与提权参数校验、上传批处理与摘要校验；新增工具或解析逻辑时补充对应测试。
 - 受限沙箱中 `node --test` 可能因子进程隔离报 `spawn EPERM`，此时直接执行测试文件。
 - `scripts/security-check.mjs` 需要 profiles 与可达的目标主机，不能在无网络环境运行；提交前不要把它作为唯一验证手段。
 
