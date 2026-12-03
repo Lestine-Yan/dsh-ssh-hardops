@@ -1,13 +1,13 @@
 {
   "name": "dsh-ssh-hardops",
-  "version": "0.3.0-beta.1",
+  "version": "0.3.2-beta.1",
   "description": "Sandboxed SSH ops for DeepSeek Harness: workspace-write remote sessions, guarded project actions, audited.",
   "license": "MIT",
   "author": "Lestine Yan",
   "keywords": ["dsh", "deepseek-harness", "ssh", "sandbox", "bubblewrap", "ops"],
   "type": "module",
   "main": "src/index.js",
-  "files": ["src", "scripts", "cordis.patch.yml", "server", "templates", "README.md"],
+  "files": ["src", "scripts", "cordis.patch.yml", "server", "templates", "docs", "README.md"],
   "engines": { "node": ">=22" },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",

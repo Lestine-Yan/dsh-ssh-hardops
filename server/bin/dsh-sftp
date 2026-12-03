@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# dsh-sftp —— SFTP 文件通道：只把项目根的 .incoming 绑成可写，其余只读。
+# 安装位置：/opt/dsh/bin/dsh-sftp (root:root 0755)
+# 由 dsh-gateway 在收到空 SSH_ORIGINAL_COMMAND（sftp 子系统请求）时 exec。
+# 项目 id 来自 authorized_keys 的 forced command，客户端无法指定。
+import os
+import shutil
+import sys
+
+from dsh_sandbox import (
+    DEFAULT_MASK,
+    HOME,
+    SandboxError,
+    load_project,
+    mask_flags,
+    project_root,
+    protect_path,
+    sibling_flags,
+)
+
+SFTP_SERVERS = (
+    "/usr/lib/openssh/sftp-server",          # Debian / Ubuntu
+    "/usr/libexec/openssh/sftp-server",      # RHEL / CentOS / Alma / Fedora
+    "/usr/lib/ssh/sftp-server",              # Arch / openSUSE
+    "/usr/local/libexec/sftp-server",        # 源码编译
+    "/usr/local/libexec/openssh/sftp-server",
+)
+
+
+def die(msg, code=64):
+    sys.stderr.write("dsh-sftp: " + msg + "\n")
+    sys.exit(code)
+
+
+def warn(msg):
+    # 默认遮蔽清单里的路径并非所有主机都有，正常会话保持安静，排障时再输出。
+    if os.environ.get("DSH_DEBUG"):
+        sys.stderr.write("dsh-sftp: " + msg + "\n")
+
+
+def incoming_dir(root):
+    inc = os.path.join(root, ".incoming")
+    if os.path.islink(inc):
+        raise SandboxError(".incoming must not be a symlink", 78)
+    if os.path.exists(inc):
+        if not os.path.isdir(inc):
+            raise SandboxError(".incoming is not a directory", 78)
+    else:
+        try:
+            os.makedirs(inc, 0o700)
+        except OSError as exc:
+            raise SandboxError("cannot create .incoming: " + str(exc), 78)
+    if os.path.realpath(inc) != inc:
+        raise SandboxError(".incoming resolves outside the project root", 78)
+    if not os.access(inc, os.W_OK):
+        raise SandboxError(".incoming is not writable by the service user", 78)
+    return inc
+
+
+def sftp_server():
+    for p in SFTP_SERVERS:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    found = shutil.which("sftp-server")
+    if found:
+        return found
+    raise SandboxError("sftp-server not found (looked for " + ", ".join(SFTP_SERVERS) + " and PATH)", 69)
+
+
+def build_argv(project, manifest, root, inc):
+    sandbox = manifest.get("sandbox") or {}
+    # 整棵树只读；只有 .incoming 被重新绑定成可写，越界写由内核返回 EROFS。
+    argv = ["bwrap", "--ro-bind", "/", "/"]
+
+    entries = list(DEFAULT_MASK)
+    raw_masks = sandbox.get("mask") or []
+    if not isinstance(raw_masks, list):
+        raise SandboxError("sandbox.mask must be a list", 78)
+    entries += raw_masks
+    for rel in (manifest.get("paths") or {}).get("protect") or []:
+        entries.append(protect_path(rel, root))
+    flags, masked = mask_flags(entries, root, "ro-empty", warn)
+    argv += flags
+
+    if sandbox.get("mask_siblings", True):
+        argv += sibling_flags(os.path.dirname(root), root, masked, "ro-empty", warn)
+
+    # 放在所有遮蔽之后，避免被 manifest 的 mask 覆盖掉。
+    argv += ["--bind", inc, inc]
+    argv += ["--dev", "/dev", "--proc", "/proc"]
+    argv += ["--unshare-all"]
+    argv += ["--cap-drop", "ALL", "--die-with-parent", "--new-session"]
+    argv += ["--chdir", inc]
+    argv += ["--setenv", "HOME", HOME]
+    argv += ["--setenv", "DSH_PROJECT", project]
+    argv += ["--setenv", "DSH_PROJECT_ROOT", root]
+    return argv
+
+
+def main():
+    if len(sys.argv) < 2:
+        die("missing project argument", 64)
+    project = sys.argv[1]
+    try:
+        manifest = load_project(project)
+        root = project_root(manifest)
+        inc = incoming_dir(root)
+        argv = build_argv(project, manifest, root, inc)
+        argv += ["--", sftp_server(), "-u", "0077", "-d", inc]
+
+        if not os.path.exists("/usr/bin/bwrap") and not os.path.exists("/bin/bwrap"):
+            raise SandboxError("bwrap not found (refusing to run unconfined)", 69)
+        if os.environ.get("DSH_DEBUG"):
+            sys.stderr.write("dsh-sftp argv: " + " ".join(argv) + "\n")
+        try:
+            os.execv("/usr/bin/bwrap", argv)
+        except FileNotFoundError:
+            raise SandboxError("bwrap not executable (refusing to run unconfined)", 69)
+    except SandboxError as exc:
+        die(str(exc), exc.code)
+
+
+if __name__ == "__main__":
+    main()

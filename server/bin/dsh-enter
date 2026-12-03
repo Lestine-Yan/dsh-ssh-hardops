@@ -4,23 +4,20 @@
 # 用法（由 sshd 的 authorized_keys command= 调用）：
 #   command="/opt/dsh/bin/dsh-enter <project>",restrict,no-pty ...
 # 注意：sshd 会把客户端原始命令追加为后续参数，这里一律忽略。
-import json
 import os
-import re
 import resource
 import sys
 
-MANIFEST_DIR = "/opt/dsh/projects"
-PROJ_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
-DEFAULT_MASK = [
-    "/www/server/panel",   # 宝塔面板：含 MySQL root 密码 / API key
-    "/root",
-    "/home",
-    "/etc/shadow",
-    "/var/lib/mysql",
-    "/opt/dsh",       # 脚本与 manifest：Agent 不可读
-]
-HOME = "/home/dshagent"
+from dsh_sandbox import (
+    DEFAULT_MASK,
+    HOME,
+    SandboxError,
+    load_project,
+    mask_flags,
+    project_root,
+    protect_path,
+    sibling_flags,
+)
 
 
 def die(msg, code=64):
@@ -28,34 +25,13 @@ def die(msg, code=64):
     sys.exit(code)
 
 
-def main():
-    if len(sys.argv) < 2:
-        die("missing project argument", 64)
-    project = sys.argv[1]
-    if not PROJ_RE.match(project):
-        die("invalid project id", 64)
+def warn(msg):
+    # 默认遮蔽清单里的路径并非所有主机都有，正常会话保持安静，排障时再输出。
+    if os.environ.get("DSH_DEBUG"):
+        sys.stderr.write("dsh-enter: " + msg + "\n")
 
-    path = os.path.join(MANIFEST_DIR, project, "manifest.json")
-    if not os.path.isfile(path):
-        die("manifest not found: " + path, 66)
-    st = os.stat(path)
-    if st.st_uid != 0:
-        die("manifest must be owned by root", 78)
-    if st.st_mode & 0o022:
-        die("manifest must not be writable by group/other", 78)
-    with open(path, "r", encoding="utf-8") as f:
-        manifest = json.load(f)
 
-    root = (manifest.get("paths") or {}).get("root") or ""
-    if not root.startswith("/") or ".." in root.split("/"):
-        die("invalid paths.root in manifest", 78)
-    if not os.path.isdir(root):
-        die("project root does not exist: " + root, 66)
-    root = os.path.realpath(root)
-
-    sandbox = manifest.get("sandbox") or {}
-    limits = sandbox.get("limits") or {}
-
+def apply_limits(limits):
     # 1) 资源限制（cgroup v1 环境下用 rlimit；按 UID 统计，注意并发）
     for key, res, factor in (
         ("nproc", resource.RLIMIT_NPROC, 1),
@@ -70,6 +46,9 @@ def main():
             except (ValueError, OSError):
                 pass
 
+
+def build_argv(project, manifest, root):
+    sandbox = manifest.get("sandbox") or {}
     argv = ["bwrap", "--ro-bind", "/", "/"]
     # 2) 项目根可写
     argv += ["--bind", root, root]
@@ -79,26 +58,21 @@ def main():
         if os.path.isdir(p):
             argv += ["--tmpfs", p]
 
-    # 4) 遮蔽敏感路径
-    masks = list(DEFAULT_MASK) + list(sandbox.get("mask") or [])
-    parent = os.path.dirname(root)
-    for p in masks:
-        if os.path.isdir(p):
-            argv += ["--tmpfs", p]
-    # 5) 兄弟站点遮蔽（跨项目读 = 看不见）
-    if sandbox.get("mask_siblings", True):
-        try:
-            for name in os.listdir(parent):
-                sib = os.path.join(parent, name)
-                if sib != root and os.path.isdir(sib):
-                    argv += ["--tmpfs", sib]
-        except OSError:
-            pass
-    # 6) 项目内保护目录（config/ data/ ...）
+    # 4) 遮蔽默认敏感路径与 manifest 中的额外路径；目录 tmpfs，文件空文件覆盖
+    entries = list(DEFAULT_MASK)
+    raw_masks = sandbox.get("mask") or []
+    if not isinstance(raw_masks, list):
+        raise SandboxError("sandbox.mask must be a list", 78)
+    entries += raw_masks
+    # 5) 项目内保护路径（config/ data/ runtime/.env ...）
     for rel in (manifest.get("paths") or {}).get("protect") or []:
-        p = os.path.realpath(os.path.join(root, rel))
-        if p.startswith(root + os.sep) and os.path.isdir(p):
-            argv += ["--tmpfs", p]
+        entries.append(protect_path(rel, root))
+    flags, masked = mask_flags(entries, root, "tmpfs", warn)
+    argv += flags
+
+    # 6) 兄弟站点遮蔽（跨项目读 = 看不见）；仍是目录级，同级文件需写入 sandbox.mask
+    if sandbox.get("mask_siblings", True):
+        argv += sibling_flags(os.path.dirname(root), root, masked, "tmpfs", warn)
 
     argv += ["--dev", "/dev", "--proc", "/proc"]
     argv += ["--unshare-all"]
@@ -111,23 +85,36 @@ def main():
     argv += ["--setenv", "DSH_PROJECT_ROOT", root]
 
     # 关键：forced command 会「替换」客户端命令，原命令只存在于 SSH_ORIGINAL_COMMAND。
-    # 想在沙箱里执行 Agent 的命令，必须由我们把它交给 bash -lc；交互式登录则保留 bash -l。
+    # 想在沙箱里执行 Agent 的命令，必须由我们把它交给 bash -c；交互式登录则保留 bash -l。
     original = os.environ.get("SSH_ORIGINAL_COMMAND", "")
     if original:
         argv += ["--", "/bin/bash", "-c", original]
     else:
         argv += ["--", "/bin/bash", "-l"]
+    return argv
 
-    if not os.path.exists("/usr/bin/bwrap") and not os.path.exists("/bin/bwrap"):
-        die("bwrap not found (refusing to run unconfined)", 69)
 
-    if os.environ.get("DSH_DEBUG"):
-        sys.stderr.write("dsh-enter argv: " + " ".join(argv) + "\n")
-
+def main():
+    if len(sys.argv) < 2:
+        die("missing project argument", 64)
+    project = sys.argv[1]
     try:
-        os.execv("/usr/bin/bwrap", argv)
-    except FileNotFoundError:
-        die("bwrap not executable (refusing to run unconfined)", 69)
+        manifest = load_project(project)
+        root = project_root(manifest)
+        apply_limits((manifest.get("sandbox") or {}).get("limits") or {})
+        argv = build_argv(project, manifest, root)
+
+        if not os.path.exists("/usr/bin/bwrap") and not os.path.exists("/bin/bwrap"):
+            raise SandboxError("bwrap not found (refusing to run unconfined)", 69)
+        if os.environ.get("DSH_DEBUG"):
+            sys.stderr.write("dsh-enter argv: " + " ".join(argv) + "\n")
+
+        try:
+            os.execv("/usr/bin/bwrap", argv)
+        except FileNotFoundError:
+            raise SandboxError("bwrap not executable (refusing to run unconfined)", 69)
+    except SandboxError as exc:
+        die(str(exc), exc.code)
 
 
 if __name__ == "__main__":
