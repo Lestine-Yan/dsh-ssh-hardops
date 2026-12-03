@@ -18,6 +18,9 @@ runq() { printf '%s\n' "$1" | sudo -u dshagent /opt/dsh/bin/dsh-enter "$PROJECT"
 echo "== T1 静态 =="
 python3 -c 'compile(open("/opt/dsh/bin/dsh-enter").read(),"e","exec")' 2>/dev/null && ok "dsh-enter 语法" || bad "dsh-enter 语法" py
 python3 -c 'compile(open("/opt/dsh/bin/dsh-run").read(),"r","exec")' 2>/dev/null && ok "dsh-run 语法" || bad "dsh-run 语法" py
+python3 -c 'compile(open("/opt/dsh/bin/dsh-sftp").read(),"e","exec")' 2>/dev/null && ok "dsh-sftp 语法" || bad "dsh-sftp 语法" py
+python3 -c 'compile(open("/opt/dsh/bin/dsh_sandbox.py").read(),"e","exec")' 2>/dev/null && ok "dsh_sandbox 语法" || bad "dsh_sandbox 语法" py
+[ -d /usr/local/lib/dsh/emptydir ] && ok "遮蔽空目录" || bad "遮蔽空目录" missing
 python3 -m json.tool "$M" >/dev/null 2>&1 && ok "manifest JSON" || bad "manifest JSON" json
 python3 - "$M" <<'PY' && ok "脚本哈希" || bad "脚本哈希" sha256
 import json,hashlib,sys,os
