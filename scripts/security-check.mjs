@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // security-check.mjs —— 用插件自己的传输层跑一遍边界回归。
 // 用法：node scripts/security-check.mjs <project> [profilesPath]
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -124,6 +125,77 @@ await need('admin 拒绝空 payload', async () => {
   const text = (r.stdout || '') + (r.stderr || '')
   if (r.exitCode !== 64 || !/payload/.test(text)) throw new Error('admin 空 payload 未拒绝：exit=' + r.exitCode + ' ' + text.trim().slice(0, 120))
   ok('admin 拒绝空 payload', 'exit=64')
+})
+
+const guardProfile = { ...p, keyPath: p.guardKeyPath }
+const sftp = (batch, cwd, timeoutMs = 30000) => pool.sftpUpload(guardProfile, { cwd, batch, timeoutMs })
+
+await need('sftp 通道可用', async () => {
+  const r = await sftp('ls\n', os.tmpdir(), 20000)
+  if (r.exitCode !== 0 || r.timedOut) throw new Error('sftp ls 失败：' + (r.stderr || '').trim().slice(0, 120))
+  ok('sftp 通道可用')
+})
+
+await need('sftp 不能写项目根（只允许 .incoming）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sec-'))
+  try {
+    fs.writeFileSync(path.join(dir, 'probe.txt'), 'probe\n')
+    const rel = '.dsh-sec-root-probe.txt'
+    const r = await sftp('put probe.txt ' + p.root + '/' + rel + '\n', dir, 20000)
+    const text = (r.stdout || '') + (r.stderr || '')
+    // sftp-server 把 EROFS 映射成通用的 SSH_FX_FAILURE，所以只断言"失败"而不锁死文案。
+    if (r.exitCode === 0) throw new Error('项目根竟然可写')
+    if (!/Failure|Read-only|Permission denied|Couldn't/i.test(text)) throw new Error('失败原因不符：' + text.trim().slice(0, 120))
+    const seen = await sandbox('test -e "$DSH_PROJECT_ROOT/' + rel + '" && echo YES || echo NO')
+    if (!/NO/.test(seen.stdout)) throw new Error('越界写入竟然留下了文件')
+    ok('sftp 不能写项目根（只允许 .incoming）')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await need('sftp 越界写被拒（项目外）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sec-'))
+  try {
+    fs.writeFileSync(path.join(dir, 'probe.txt'), 'probe\n')
+    const r = await sftp('put probe.txt /tmp/.dsh_sftp_probe\n', dir, 20000)
+    const text = (r.stdout || '') + (r.stderr || '')
+    if (r.exitCode === 0) throw new Error('项目外写入竟然成功')
+    if (!/Failure|Read-only|Permission denied|Couldn't/i.test(text)) throw new Error('失败原因不符：' + text.trim().slice(0, 120))
+    ok('sftp 越界写被拒（项目外）')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await need('sftp 上传 .incoming 并校验哈希', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sec-'))
+  const name = '.dsh-sec-' + Date.now() + '.txt'
+  const body = 'dsh sftp probe\n'
+  try {
+    fs.writeFileSync(path.join(dir, 'probe.txt'), body)
+    const expect = createHash('sha256').update(body).digest('hex')
+    const r = await sftp('put probe.txt ' + name + '\n', dir, 30000)
+    if (r.exitCode !== 0) throw new Error('上传失败：' + (r.stderr || '').trim().slice(0, 120))
+    const sum = await sandbox('sha256sum "$DSH_PROJECT_ROOT/.incoming/' + name + '"')
+    const got = sum.stdout.trim().split(/\s+/)[0]
+    if (got !== expect) {
+      await sandbox('rm -f "$DSH_PROJECT_ROOT/.incoming/' + name + '"')
+      throw new Error('哈希不一致：' + got)
+    }
+    // 第二次上传同名文件：rename 必须覆盖，且内容以新版本为准。
+    fs.writeFileSync(path.join(dir, 'probe.txt'), body + 'v2\n')
+    const v2 = createHash('sha256').update(body + 'v2\n').digest('hex')
+    const r2 = await sftp('put probe.txt ' + name + '\n', dir, 30000)
+    const sum2 = await sandbox('sha256sum "$DSH_PROJECT_ROOT/.incoming/' + name + '"')
+    const got2 = sum2.stdout.trim().split(/\s+/)[0]
+    await sandbox('rm -f "$DSH_PROJECT_ROOT/.incoming/' + name + '"')
+    if (r2.exitCode !== 0) throw new Error('覆盖上传失败：' + (r2.stderr || '').trim().slice(0, 120))
+    if (got2 !== v2) throw new Error('同名覆盖后哈希不符：' + got2)
+    ok('sftp 上传 .incoming 并校验哈希', name)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 pool.close(project)
