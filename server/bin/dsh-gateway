@@ -5,6 +5,7 @@
 #   describe                         只读登记表
 #   exec-root                        以 root 执行，payload 走 stdin
 #   admin <register|remove>          manifest 变更，payload 走 stdin
+#   （空原始命令）                     sftp 子系统请求 → exec dsh-sftp，只能写 .incoming
 # describe / exec-root / admin 是保留命令，manifest 中同名 action 不可达。
 # authorized_keys: command="/opt/dsh/bin/dsh-gateway <project>",restrict,no-pty ...
 import os
@@ -23,6 +24,22 @@ def die(msg, code=64):
     sys.exit(code)
 
 
+def is_subsystem_request(raw):
+    """判断这次会话是不是 sftp 子系统请求。
+
+    子系统请求没有可用的客户端命令位，SSH_ORIGINAL_COMMAND 要么为空，要么是
+    sshd_config 中 Subsystem 行的命令串（OpenSSH 8.0 实测如此）。guard 密钥的合法
+    exec 命令都符合固定语法且不以 '-' 开头，因此把空值、前导 '-'、internal-sftp
+    与 *sftp-server 视为文件通道，其余交给下面的语法校验。
+    """
+    if not raw or raw.startswith("-"):
+        return True
+    first = raw.split()[0]
+    if first == "internal-sftp":
+        return True
+    return first.rsplit("/", 1)[-1] == "sftp-server"
+
+
 def main():
     if len(sys.argv) < 2:
         die("missing project argument")
@@ -31,8 +48,14 @@ def main():
         die("invalid project id")
 
     raw = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
-    if not raw:
-        die("no command requested")
+    # sftp 子系统请求的形态随 OpenSSH 版本不同：多数版本留空，8.0 会把 sshd_config 里
+    # Subsystem 那行的命令串原样塞进 SSH_ORIGINAL_COMMAND。两种都转到文件通道。
+    if is_subsystem_request(raw):
+        sftp = "/opt/dsh/bin/dsh-sftp"
+        try:
+            os.execv(sftp, [sftp, project])
+        except OSError as exc:
+            die("sftp channel unavailable: " + str(exc), 69)
     if "\n" in raw or "\r" in raw or len(raw) > 200:
         die("invalid command")
 
