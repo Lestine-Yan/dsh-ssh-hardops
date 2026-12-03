@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -11,6 +12,7 @@ import { execRootPayload, validateEscalationArgs } from './lib/escalation.js'
 import { MAX_SOURCE_BYTES, parseAllowed, registerPayload, removePayload } from './lib/manifest-ops.js'
 import { createManifestReader } from './lib/describe.js'
 import { lookup, checkArgument, needsConfirm } from './lib/gate.js'
+import { REMOTE_NAME_RE, batchFor, planSource, localDigest, parseVerify, verifyCommand, cleanupCommand } from './lib/upload.js'
 
 export const name = 'dsh-ssh-hardops'
 export const inject = ['tools']
@@ -23,6 +25,8 @@ export const Config = Schema.object({
   rootExec: Schema.string().default('approve'),
   rootExecMaxTimeoutSec: Schema.number().default(600),
   uploadRoots: Schema.array(Schema.string()).default([]),
+  uploadMaxBytes: Schema.number().default(268435456),
+  uploadTimeoutMs: Schema.number().default(600000),
   auditRetentionDays: Schema.number().default(30),
 })
 
@@ -200,7 +204,7 @@ export function apply(ctx, config) {
 
   ctx.tools.register(defineTool({
     name: 'ssh_doctor',
-    description: 'Verify the remote sandbox: identity, read-only root, masked panel, masked file, writable project root.',
+    description: 'Verify the remote sandbox: identity, read-only root, masked panel, masked file, writable project root, and sftp upload channel.',
     parameters: { project: { type: 'string', required: true, description: 'Project id' } },
     output: textOut(),
     async execute(args) {
@@ -216,8 +220,23 @@ export function apply(ctx, config) {
         ].join('; ')
         const r = await exec(args.project, cmd, 20000)
         const raw = r.stdout.trim()
-        const ok = r.exitCode === 0 && /panel=0/.test(raw) && /shadow=0/.test(raw) && /writable=yes/.test(raw) && !/id=root/.test(raw)
-        return enc({ ok, raw, stderr: redact(r.stderr).trim() })
+        // sftp 探测走 guard 通道：只是 ls 一下起始目录，不写任何文件。
+        let sftp = 'skipped'
+        if (profile.guardKeyPath) {
+          try {
+            const probe = await pool.sftpUpload({ ...profile, keyPath: profile.guardKeyPath }, {
+              bin: profile.sftpBin,
+              cwd: os.tmpdir(),
+              batch: 'ls\n',
+              timeoutMs: 15000,
+            })
+            sftp = probe.exitCode === 0 && !probe.timedOut ? 'ok' : 'fail'
+          } catch {
+            sftp = 'fail'
+          }
+        }
+        const ok = r.exitCode === 0 && /panel=0/.test(raw) && /shadow=0/.test(raw) && /writable=yes/.test(raw) && !/id=root/.test(raw) && sftp !== 'fail'
+        return enc({ ok, sftp, raw, stderr: redact(r.stderr).trim() })
       } catch (e) {
         return enc({ ok: false, error: e.message })
       }
@@ -412,7 +431,7 @@ export function apply(ctx, config) {
 
   ctx.tools.register(defineTool({
     name: 'ssh_upload',
-    description: 'Upload a local file into the project remote .incoming directory (base64 chunks over the sandboxed channel).',
+    description: 'Upload a local file into the project remote .incoming directory over the guard channel (SFTP, one connection, atomic rename, sha256 verified).',
     parameters: {
       project: { type: 'string', required: true, description: 'Project id' },
       localPath: { type: 'string', required: true, description: 'Absolute local path under configured uploadRoots' },
@@ -420,6 +439,7 @@ export function apply(ctx, config) {
     },
     output: textOut(),
     async execute(args) {
+      let plan = null
       try {
         const roots = config.uploadRoots || []
         const local = path.resolve(args.localPath)
@@ -428,27 +448,57 @@ export function apply(ctx, config) {
           return local === baseDir || local.startsWith(baseDir + path.sep)
         })
         if (!inside) throw new Error('localPath is not under uploadRoots')
-        if (!/^[A-Za-z0-9._-]{1,128}$/.test(args.remoteName)) throw new Error('invalid remoteName')
+        if (!REMOTE_NAME_RE.test(String(args.remoteName || ''))) throw new Error('invalid remoteName')
         const st = fs.statSync(local)
         if (!st.isFile()) throw new Error('not a regular file')
-        if (st.size > 8 * 1024 * 1024) throw new Error('file too large (8MB cap)')
-        const buf = fs.readFileSync(local)
-        const remote = '.incoming/' + args.remoteName
-        await exec(args.project, 'mkdir -p "$DSH_PROJECT_ROOT/.incoming"', 10000)
-        const CHUNK = 12000
-        let chunks = 0
-        for (let off = 0; off < buf.length; off += CHUNK) {
-          const b64 = buf.subarray(off, off + CHUNK).toString('base64')
-          const redir = off === 0 ? '>' : '>>'
-          const cmd = "printf %s '" + b64 + "' | base64 -d " + redir + ' "$DSH_PROJECT_ROOT/' + remote + '"'
-          const r = await exec(args.project, cmd, 30000)
-          if (r.exitCode !== 0) throw new Error('chunk ' + chunks + ' failed: ' + String(r.stderr).slice(0, 200))
-          chunks += 1
+        const cap = config.uploadMaxBytes || 268435456
+        if (st.size > cap) throw new Error('file too large (' + cap + ' bytes cap)')
+
+        const profile = getProject(config.profilesPath, args.project)
+        if (!profile.guardKeyPath) throw new Error('profile has no guardKeyPath (the upload channel runs over the guard key)')
+
+        const sha256 = await localDigest(local)
+        plan = planSource(local)
+        const transfer = await pool.sftpUpload({ ...profile, keyPath: profile.guardKeyPath }, {
+          bin: profile.sftpBin || 'sftp',
+          cwd: plan.cwd,
+          batch: batchFor(plan.name, args.remoteName),
+          timeoutMs: config.uploadTimeoutMs || 600000,
+        })
+        if (transfer.timedOut) throw new Error('sftp upload timed out after ' + (config.uploadTimeoutMs || 600000) + 'ms')
+        if (transfer.exitCode !== 0) {
+          const detail = String(redact(transfer.stderr || transfer.stdout)).trim().slice(0, 2000)
+          throw new Error('sftp failed (exit ' + transfer.exitCode + '): ' + detail)
         }
-        const sum = await exec(args.project, 'sha256sum "$DSH_PROJECT_ROOT/' + remote + '" | cut -d" " -f1', 10000)
-        return enc({ ok: true, bytes: buf.length, chunks, remote, sha256: sum.stdout.trim() })
+
+        // sftp 不做哈希，完成后回读一次摘要与大小；不一致就删掉，避免留下半个产物。
+        const check = await exec(args.project, verifyCommand(args.remoteName), 60000)
+        const remote = parseVerify(check.stdout)
+        if (check.exitCode !== 0 || remote.sha256 === null) {
+          await exec(args.project, cleanupCommand(args.remoteName), 15000).catch(() => {})
+          throw new Error('remote verification failed: ' + String(redact(check.stderr || check.stdout)).trim().slice(0, 500))
+        }
+        if (remote.sha256 !== sha256 || remote.size !== st.size) {
+          await exec(args.project, cleanupCommand(args.remoteName), 15000).catch(() => {})
+          throw new Error('sha256/size mismatch after upload; the remote file was removed')
+        }
+
+        const seconds = Math.max(transfer.durationMs, 1) / 1000
+        return enc({
+          ok: true,
+          bytes: st.size,
+          sha256,
+          verified: true,
+          remote: '.incoming/' + args.remoteName,
+          elapsedMs: transfer.durationMs,
+          throughputBytesPerSec: Math.round(st.size / seconds),
+        })
       } catch (e) {
         return enc({ ok: false, error: e.message })
+      } finally {
+        if (plan && plan.cleanup) {
+          try { fs.unlinkSync(plan.cleanup) } catch {}
+        }
       }
     },
   }))

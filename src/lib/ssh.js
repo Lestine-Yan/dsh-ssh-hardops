@@ -43,16 +43,9 @@ export function redact(text) {
     .replace(KV_COLON, '$1=[REDACTED]')
 }
 
-// 用系统 ssh 客户端，而不是进程内 ssh2：
-// 宿主对 CJS 的 ESM 互操作不可控，进程内依赖会被层层包裹；
-// 子进程里的 ssh 完全不受影响，也顺带减掉一个运行时依赖。
-export function buildArgs(profile, command) {
-  if (!profile.host || !profile.user) throw new Error('profile missing host/user')
-  if (!profile.keyPath) throw new Error('profile missing keyPath')
+export function connectOptions(profile) {
   const hostKeyPolicy = profile.hostKeyPolicy || 'accept-new'
-  const args = [
-    '-i', profile.keyPath,
-    '-p', String(profile.port || 22),
+  const opts = [
     '-o', 'BatchMode=yes',
     '-o', 'IdentitiesOnly=yes',
     '-o', 'StrictHostKeyChecking=' + hostKeyPolicy,
@@ -61,8 +54,30 @@ export function buildArgs(profile, command) {
     '-o', 'ServerAliveCountMax=3',
     '-o', 'LogLevel=ERROR',
   ]
-  if (profile.knownHostsPath) args.push('-o', 'UserKnownHostsFile=' + profile.knownHostsPath)
+  if (profile.knownHostsPath) opts.push('-o', 'UserKnownHostsFile=' + profile.knownHostsPath)
+  return opts
+}
+
+// 用系统 ssh 客户端，而不是进程内 ssh2：
+// 宿主对 CJS 的 ESM 互操作不可控，进程内依赖会被层层包裹；
+// 子进程里的 ssh 完全不受影响，也顺带减掉一个运行时依赖。
+export function buildArgs(profile, command) {
+  if (!profile.host || !profile.user) throw new Error('profile missing host/user')
+  if (!profile.keyPath) throw new Error('profile missing keyPath')
+  const args = ['-i', profile.keyPath, '-p', String(profile.port || 22)]
+  args.push(...connectOptions(profile))
   args.push(profile.user + '@' + profile.host, command)
+  return args
+}
+
+// sftp 的端口选项是 -P，不能复用 ssh 的 -p（-p 在 sftp 里是保留 mtime）。
+export function buildSftpArgs(profile) {
+  if (!profile.host || !profile.user) throw new Error('profile missing host/user')
+  if (!profile.keyPath) throw new Error('profile missing keyPath')
+  const args = ['-i', profile.keyPath, '-P', String(profile.port || 22)]
+  args.push(...connectOptions(profile))
+  args.push('-B', '65536', '-b', '-')
+  args.push(profile.user + '@' + profile.host)
   return args
 }
 
@@ -111,6 +126,54 @@ export class Pool {
         if (err.length + s.length > maxBytes) { truncated = true; err += s.slice(0, Math.max(0, maxBytes - err.length)) }
         else err += s
       })
+      child.on('error', (e) => { clearTimeout(timer); settled = true; reject(e) })
+      child.on('close', (code) => finish({ exitCode: code, stdout: out, stderr: err, truncated, timedOut }))
+    })
+  }
+
+  // 单连接 SFTP：批处理命令走 stdin，数据由 sftp 自己从本地文件读取。
+  // 不采集大块 stdout（sftp 批处理模式很安静），只保留诊断用输出。
+  async sftpUpload(profile, opts = {}) {
+    const bin = opts.bin || profile.sftpBin || 'sftp'
+    const args = buildSftpArgs(profile)
+    const timeoutMs = opts.timeoutMs || 600000
+    const started = Date.now()
+
+    return await new Promise((resolve, reject) => {
+      let out = ''
+      let err = ''
+      let truncated = false
+      let timedOut = false
+      let settled = false
+
+      const push = (current, chunk) => {
+        if (current.length + chunk.length <= MAX_OUT) return current + chunk
+        truncated = true
+        return current + chunk.slice(0, Math.max(0, MAX_OUT - current.length))
+      }
+
+      const child = spawn(bin, args, { cwd: opts.cwd, windowsHide: true })
+
+      const finish = (result) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ ...result, durationMs: Date.now() - started })
+      }
+
+      const timer = setTimeout(() => {
+        timedOut = true
+        try { child.kill('SIGKILL') } catch {}
+        finish({ exitCode: null, stdout: out, stderr: err, truncated, timedOut: true })
+      }, timeoutMs)
+
+      try {
+        child.stdin.on('error', () => {})
+        child.stdin.end(opts.batch === undefined ? '' : opts.batch)
+      } catch {}
+
+      child.stdout.on('data', (d) => { out = push(out, d.toString('utf8')) })
+      child.stderr.on('data', (d) => { err = push(err, d.toString('utf8')) })
       child.on('error', (e) => { clearTimeout(timer); settled = true; reject(e) })
       child.on('close', (code) => finish({ exitCode: code, stdout: out, stderr: err, truncated, timedOut }))
     })
