@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-# dsh-gateway —— guard 入口。语法：
-#   <action> [--arg X] [--lines N]   执行登记项
-#   cap <action> <arg>               旧参数式调用（兼容）
-#   describe                         只读登记表
-#   exec-root                        以 root 执行，payload 走 stdin
-#   admin <register|remove>          manifest 变更，payload 走 stdin
-#   （空原始命令）                     sftp 子系统请求 → exec dsh-sftp，只能写 .incoming
-# describe / exec-root / admin 是保留命令，manifest 中同名 action 不可达。
-# authorized_keys: command="/opt/dsh/bin/dsh-gateway <project>",restrict,no-pty ...
+# dsh-gateway —— 单 SSH 密钥的主机级入口。
+# 安装位置：/opt/dsh/bin/dsh-gateway (root:root 0755)
+# authorized_keys: command="/opt/dsh/bin/dsh-gateway",restrict,no-pty ...
+# 语法：
+#   普通命令                         只读沙箱（经 sudo -u dshreader）
+#   describe                         主机元数据，只读
+#   dsh:challenge                    生成一次性 nonce
+#   dsh:write                        验签后写执行，payload 走 stdin
+#   SFTP 子系统请求                   只能写 /opt/dsh/.incoming
+import base64
+import json
 import os
-import re
 import sys
 
-PROJ_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
-CMD_RE = re.compile(r"^([a-z][a-z0-9_-]{0,31})(?:\s+--arg\s+([A-Za-z0-9._-]{1,64}))?(?:\s+--lines\s+([0-9]{1,4}))?\s*$")
-CAP_RE = re.compile(r"^cap\s+([a-z][a-z0-9_]{0,31})\s+([A-Za-z0-9._-]{1,64})$")
-ADMIN_RE = re.compile(r"^admin\s+(register|remove)$")
-RESERVED = ("describe", "exec-root", "admin")
+from dsh_sandbox import (
+    DEFAULT_CWD,
+    INCOMING_DIR,
+    SandboxError,
+    approval_key_ids,
+    load_global_config,
+)
 
 
 def die(msg, code=64):
@@ -25,14 +28,7 @@ def die(msg, code=64):
 
 
 def is_subsystem_request(raw):
-    """判断这次会话是不是 sftp 子系统请求。
-
-    子系统请求没有可用的客户端命令位，SSH_ORIGINAL_COMMAND 要么为空，要么是
-    sshd_config 中 Subsystem 行的命令串（OpenSSH 8.0 实测如此）。guard 密钥的合法
-    exec 命令都符合固定语法且不以 '-' 开头，因此把空值、前导 '-'、internal-sftp
-    与 *sftp-server 视为文件通道，其余交给下面的语法校验。
-    """
-    if not raw or raw.startswith("-"):
+    if not raw:
         return True
     first = raw.split()[0]
     if first == "internal-sftp":
@@ -40,58 +36,63 @@ def is_subsystem_request(raw):
     return first.rsplit("/", 1)[-1] == "sftp-server"
 
 
+def describe():
+    try:
+        config = load_global_config()
+    except SandboxError as exc:
+        die(str(exc), exc.code)
+    keys = approval_key_ids()
+    payload = {
+        "ok": True,
+        "host_id": config.get("host_id"),
+        "default_cwd": DEFAULT_CWD,
+        "incoming_dir": INCOMING_DIR,
+        "readonly": True,
+        "network": config.get("network") is True,
+        "write_users": list(config.get("write_users") or []),
+        "write_timeout_sec": config.get("write_timeout_sec"),
+        "approval_keys": keys,
+        "write_available": bool(keys),
+    }
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.exit(0)
+
+
 def main():
-    if len(sys.argv) < 2:
-        die("missing project argument")
-    project = sys.argv[1]
-    if not PROJ_RE.match(project):
-        die("invalid project id")
+    raw = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    probe = raw.strip()
+    if probe == "describe":
+        describe()
 
-    raw = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
-    # sftp 子系统请求的形态随 OpenSSH 版本不同：多数版本留空，8.0 会把 sshd_config 里
-    # Subsystem 那行的命令串原样塞进 SSH_ORIGINAL_COMMAND。两种都转到文件通道。
-    if is_subsystem_request(raw):
-        sftp = "/opt/dsh/bin/dsh-sftp"
-        try:
-            os.execv(sftp, [sftp, project])
-        except OSError as exc:
-            die("sftp channel unavailable: " + str(exc), 69)
-    if "\n" in raw or "\r" in raw or len(raw) > 200:
-        die("invalid command")
-
-    run = "/opt/dsh/bin/dsh-run"
     sudo = "/usr/bin/sudo" if os.path.exists("/usr/bin/sudo") else "/bin/sudo"
     if not os.path.exists(sudo):
         die("sudo not found", 69)
 
-    argv = None
-    if raw == "describe":
-        argv = [sudo, "-n", run, "--describe", project]
-    elif raw == "exec-root":
-        argv = [sudo, "-n", run, "--exec-root", project]
+    if is_subsystem_request(raw):
+        argv = [sudo, "-n", "-u", "dshreader", "/opt/dsh/bin/dsh-sftp"]
+    elif probe == "dsh:challenge":
+        argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", "--challenge"]
+    elif probe == "dsh:write":
+        argv = [sudo, "-n", "/opt/dsh/bin/dsh-run", "--write"]
     else:
-        m0 = ADMIN_RE.match(raw)
-        if m0:
-            argv = [sudo, "-n", run, "--admin", m0.group(1), project]
-        else:
-            m = CAP_RE.match(raw)
-            if m:
-                argv = [sudo, "-n", run, "--cap", project, m.group(1), m.group(2)]
-            else:
-                m2 = CMD_RE.match(raw)
-                if not m2:
-                    die("invalid command syntax")
-                action, arg, lines = m2.group(1), m2.group(2), m2.group(3)
-                if action in RESERVED:
-                    die("reserved command name")
-                argv = [sudo, "-n", run, project, action]
-                if arg:
-                    argv += ["--arg", arg]
-                if lines:
-                    argv += ["--lines", lines]
+        if not raw:
+            die("empty command")
+        if "\0" in raw:
+            die("invalid command")
+        try:
+            encoded = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+        except UnicodeEncodeError:
+            die("invalid command encoding")
+        argv = [
+            sudo, "-n", "-u", "dshreader",
+            "/opt/dsh/bin/dsh-enter", "--command-b64", encoded,
+        ]
 
     os.environ.pop("SSH_ORIGINAL_COMMAND", None)
-    os.execv(sudo, argv)
+    try:
+        os.execv(sudo, argv)
+    except OSError as exc:
+        die("cannot execute gateway target: " + str(exc), 69)
 
 
 if __name__ == "__main__":
