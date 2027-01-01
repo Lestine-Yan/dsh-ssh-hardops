@@ -2,5 +2,5 @@
     - id: dsh-ssh-hardops
       name: dsh-ssh-hardops
       config:
-        requireStrongSandbox: true
         outputMaxBytes: 32768
+        writeExec: approve

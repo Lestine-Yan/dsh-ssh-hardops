@@ -1,7 +1,7 @@
 {
   "name": "dsh-ssh-hardops",
-  "version": "0.3.2-beta.1",
-  "description": "Sandboxed SSH ops for DeepSeek Harness: workspace-write remote sessions, guarded project actions, audited.",
+  "version": "0.3.2-beta.2",
+  "description": "Host-level read-only SSH ops for DeepSeek Harness: signed approval write channel, staged uploads, audited.",
   "license": "MIT",
   "author": "Lestine Yan",
   "keywords": ["dsh", "deepseek-harness", "ssh", "sandbox", "bubblewrap", "ops"],
