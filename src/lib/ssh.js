@@ -13,18 +13,22 @@ export function profilesPath(configPath) {
 
 export function loadProfiles(configPath) {
   const file = profilesPath(configPath)
+  let data
   try {
-    const data = JSON.parse(fs.readFileSync(file, 'utf8'))
-    return { projects: (data && data.projects) || {} }
+    data = JSON.parse(fs.readFileSync(file, 'utf8'))
   } catch {
-    return { projects: {} }
+    return { hosts: {} }
   }
+  if (data && data.projects && !data.hosts) {
+    throw new Error('legacy per-project profiles are no longer supported; migrate to hosts')
+  }
+  return { hosts: (data && data.hosts) || {} }
 }
 
-export function getProject(configPath, id) {
-  const p = loadProfiles(configPath).projects[id]
-  if (!p) throw new Error('unknown project: ' + id)
-  if (!p.host || !p.user) throw new Error('project ' + id + ' missing host/user')
+export function getHost(configPath, id) {
+  const p = loadProfiles(configPath).hosts[id]
+  if (!p) throw new Error('unknown host: ' + id)
+  if (!p.host || !p.user) throw new Error('host ' + id + ' missing host/user')
   return p
 }
 

@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { buildArgs, buildSftpArgs } from '../src/lib/ssh.js'
-import { batchFor, cleanupCommand, localDigest, parseVerify, planSource, tempName, verifyCommand } from '../src/lib/upload.js'
+import { STAGING_DIR, batchFor, localDigest, parseVerify, planSource, remotePath, removeBatch, tempName, verifyCommand } from '../src/lib/upload.js'
 
 const profile = { host: 'example.com', user: 'dshagent', keyPath: 'C:/k', port: 2222 }
 
@@ -94,7 +94,12 @@ test('verify output carries the hash and the size', () => {
 })
 
 test('the remote commands only accept a bare file name', () => {
-  assert.equal(verifyCommand('app.tgz'), 'sha256sum "$DSH_PROJECT_ROOT/.incoming/app.tgz"; stat -c %s "$DSH_PROJECT_ROOT/.incoming/app.tgz"')
-  assert.equal(cleanupCommand('app.tgz'), 'rm -f "$DSH_PROJECT_ROOT/.incoming/app.tgz"')
+  assert.equal(STAGING_DIR, '/opt/dsh/.incoming')
+  assert.equal(remotePath('app.tgz'), '/opt/dsh/.incoming/app.tgz')
+  assert.equal(verifyCommand('app.tgz'), 'sha256sum "/opt/dsh/.incoming/app.tgz"; stat -c %s "/opt/dsh/.incoming/app.tgz"')
+  assert.equal(removeBatch('app.tgz'), 'rm app.tgz\n')
   assert.throws(() => verifyCommand('a b'), /remoteName/)
+  assert.throws(() => removeBatch('../escape'), /remoteName/)
+  assert.throws(() => remotePath('..'), /remoteName/)
+  assert.throws(() => remotePath('.'), /remoteName/)
 })

@@ -3,9 +3,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-export const REMOTE_NAME_RE = /^[A-Za-z0-9._-]{1,128}$/
+export const REMOTE_NAME_RE = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/
 const SAFE_NAME_RE = /^[A-Za-z0-9._-]{1,128}$/
 export const TMP_PREFIX = '.dsh-tmp-'
+export const STAGING_DIR = '/opt/dsh/.incoming'
 
 export function tempName(remoteName) {
   return TMP_PREFIX + remoteName
@@ -46,15 +47,19 @@ export async function localDigest(file) {
   })
 }
 
-export function verifyCommand(remoteName) {
+export function remotePath(remoteName) {
   if (!REMOTE_NAME_RE.test(remoteName)) throw new Error('invalid remoteName: ' + remoteName)
-  const target = '"$DSH_PROJECT_ROOT/.incoming/' + remoteName + '"'
+  return STAGING_DIR + '/' + remoteName
+}
+
+export function verifyCommand(remoteName) {
+  const target = '"' + remotePath(remoteName) + '"'
   return 'sha256sum ' + target + '; stat -c %s ' + target
 }
 
-export function cleanupCommand(remoteName) {
+export function removeBatch(remoteName) {
   if (!REMOTE_NAME_RE.test(remoteName)) throw new Error('invalid remoteName: ' + remoteName)
-  return 'rm -f "$DSH_PROJECT_ROOT/.incoming/' + remoteName + '"'
+  return 'rm ' + remoteName + '\n'
 }
 
 export function parseVerify(stdout) {

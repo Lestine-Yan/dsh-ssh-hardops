@@ -1,3 +1,4 @@
 # /etc/sudoers.d/dsh-run
-# 只放行一个入口；参数校验在 dsh-run 内部完成（不要在这里写通配）。
-dshagent ALL=(root) NOPASSWD: /opt/dsh/bin/dsh-run
+# 只放行固定入口和子命令；参数校验在 dsh-run 内部完成。
+dshagent ALL=(root) NOPASSWD: /opt/dsh/bin/dsh-run --challenge, /opt/dsh/bin/dsh-run --write
+dshagent ALL=(dshreader) NOPASSWD: /opt/dsh/bin/dsh-enter, /opt/dsh/bin/dsh-sftp

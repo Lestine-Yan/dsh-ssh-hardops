@@ -9,7 +9,7 @@ dist/
 coverage/
 
 # --- local temp (harness / probes / approval state) ---
-.dsh/temp/*
+.dsh
 !.dsh/temp/.gitkeep
 .tmp-dsh/
 *.log

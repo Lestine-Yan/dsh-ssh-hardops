@@ -1,36 +1,45 @@
 #!/usr/bin/env python3
-# dsh-run —— 特权守卫：校验 manifest / 脚本哈希 / 切身份 / 审计。
-# 安装位置：/opt/dsh/bin/dsh-run  (root:root 0755)
+# dsh-run —— root 拥有的签名写守卫。
+# 安装位置：/opt/dsh/bin/dsh-run (root:root 0755)
 # 调用：
-#   sudo -n /opt/dsh/bin/dsh-run <project> <action> [--arg X] [--lines N]   执行登记项
-#   sudo -n /opt/dsh/bin/dsh-run --cap <project> <action> <arg>             旧参数式调用（兼容）
-#   sudo -n /opt/dsh/bin/dsh-run --describe <project>                       只读元数据
-#   sudo -n /opt/dsh/bin/dsh-run --exec-root <project>                      以 root 执行，payload 走 stdin
-#   sudo -n /opt/dsh/bin/dsh-run --admin <register|remove> <project>        manifest 变更，payload 走 stdin
-# 输出：stdout 一行 JSON（插件解析），退出码透传脚本结果。
+#   sudo -n /opt/dsh/bin/dsh-run --challenge   生成一次性 nonce
+#   sudo -n /opt/dsh/bin/dsh-run --write       验签后以显式身份执行，payload 走 stdin
+import base64
+import binascii
 import hashlib
 import json
 import os
 import pwd
 import re
+import secrets
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
-BASE = "/opt/dsh/projects"
+from dsh_sandbox import (
+    APPROVAL_RUNTIME_DIR,
+    DEFAULT_CWD,
+    INCOMING_DIR,
+    KEY_ID_RE,
+    USER_RE,
+    SandboxError,
+    approval_key_path,
+    load_global_config,
+)
+
 LOG_DIR = "/var/log/dsh"
-PROJ_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
-ACTION_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-ARG_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-SHA_RE = re.compile(r"^[a-f0-9]{64}$")
 MAX_OUT = 256 * 1024
 MAX_PAYLOAD = 64 * 1024
-MAX_EXEC_COMMAND = 16 * 1024
-MAX_SOURCE = 256 * 1024
-EXEC_ROOT_MAX_SEC = 600
+MAX_COMMAND_BYTES = 16 * 1024
+MAX_JUSTIFICATION = 1000
+NONCE_TTL_SEC = 120
+MAX_PENDING_NONCES = 1024
 ENV_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+NONCE_RE = re.compile(r"^[a-f0-9]{64}$")
 REDACT = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED-PRIVATE-KEY]"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{16,}"), r"\1[REDACTED]"),
@@ -51,6 +60,8 @@ def audit(entry):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
     except OSError:
         pass
 
@@ -61,210 +72,221 @@ def redact(text):
     return text
 
 
-def clamp_int(value, default, low, high):
+def load_config_or_out():
     try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(low, min(high, number))
+        return load_global_config()
+    except SandboxError as exc:
+        out({"ok": False, "error": str(exc)}, exc.code)
 
 
-def read_payload():
+def read_payload(config=None):
     data = sys.stdin.buffer.read(MAX_PAYLOAD + 1)
     if len(data) > MAX_PAYLOAD:
+        if config is not None:
+            audit_denied(config, {}, "payload too large", 64)
         out({"ok": False, "error": "payload too large"}, 64)
     try:
         payload = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
+        if config is not None:
+            audit_denied(config, {}, "invalid payload json", 64)
         out({"ok": False, "error": "invalid payload json"}, 64)
     if not isinstance(payload, dict):
+        if config is not None:
+            audit_denied(config, {}, "payload must be an object", 64)
         out({"ok": False, "error": "payload must be an object"}, 64)
     return payload
 
 
-def load_manifest(project):
-    manifest_path = os.path.join(BASE, project, "manifest.json")
-    if not os.path.isfile(manifest_path):
-        out({"ok": False, "error": "manifest not found"}, 66)
-    st = os.stat(manifest_path)
-    if st.st_uid != 0:
-        out({"ok": False, "error": "manifest must be owned by root"}, 78)
-    if st.st_mode & 0o022:
-        out({"ok": False, "error": "manifest must not be writable by group/other"}, 78)
+def actor():
+    return os.environ.get("SUDO_USER", "unknown")
+
+
+def timestamp():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def audit_denied(config, payload, reason, code):
+    data = payload if isinstance(payload, dict) else {}
+    audit({
+        "ts": timestamp(),
+        "audit_id": uuid.uuid4().hex,
+        "actor": actor(),
+        "verb": "write-denied",
+        "host_id": (config or {}).get("host_id"),
+        "key_id": str(data.get("key_id") or "")[:64],
+        "as": str(data.get("as") or "")[:64],
+        "command": redact(str(data.get("command") or ""))[:512],
+        "justification": redact(str(data.get("justification") or ""))[:200],
+        "reason": reason,
+        "denied_code": code,
+    })
+    out({"ok": False, "error": reason}, code)
+
+
+def ensure_runtime_dir():
+    root = "/run/dsh"
+    if not os.path.isdir(root):
+        os.makedirs(root, 0o755)
+    if os.path.islink(root) or not os.path.isdir(root) or os.stat(root).st_uid != 0:
+        raise SandboxError("unsafe /run/dsh", 78)
+    if os.stat(root).st_mode & 0o022:
+        raise SandboxError("unsafe permissions on /run/dsh", 78)
+    if not os.path.isdir(APPROVAL_RUNTIME_DIR):
+        os.makedirs(APPROVAL_RUNTIME_DIR, 0o700)
+    if os.path.islink(APPROVAL_RUNTIME_DIR) or os.stat(APPROVAL_RUNTIME_DIR).st_uid != 0:
+        raise SandboxError("unsafe approval runtime dir", 78)
+    if os.stat(APPROVAL_RUNTIME_DIR).st_mode & 0o077:
+        os.chmod(APPROVAL_RUNTIME_DIR, 0o700)
+
+
+def cleanup_nonces(now):
     try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            manifest = json.load(f)
-    except (OSError, ValueError) as exc:
-        out({"ok": False, "error": "invalid manifest: " + str(exc)}, 66)
-    if not isinstance(manifest, dict):
-        out({"ok": False, "error": "invalid manifest"}, 66)
-    return manifest_path, manifest
+        names = os.listdir(APPROVAL_RUNTIME_DIR)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(APPROVAL_RUNTIME_DIR, name)
+        if name.endswith(".json"):
+            try:
+                st = os.lstat(path)
+                with open(path, "r", encoding="utf-8") as f:
+                    record = json.load(f)
+                if float(record.get("expires", 0)) <= now or now - st.st_mtime > NONCE_TTL_SEC * 2:
+                    os.unlink(path)
+            except (OSError, ValueError):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        elif name.endswith(".used"):
+            try:
+                if now - os.lstat(path).st_mtime > NONCE_TTL_SEC * 2:
+                    os.unlink(path)
+            except OSError:
+                pass
 
 
-def project_root(manifest):
-    root = (manifest.get("paths") or {}).get("root") or ""
-    if not root.startswith("/") or ".." in root.split("/") or not os.path.isdir(root):
-        out({"ok": False, "error": "invalid project root"}, 66)
-    return os.path.realpath(root)
-
-
-def registry(manifest):
-    """actions 与遗留 capabilities 归一成一张登记表；actions 优先。"""
-    merged = {}
-    for section in ("capabilities", "actions"):
-        group = manifest.get(section)
-        if not isinstance(group, dict):
-            continue
-        for name, spec in group.items():
-            if isinstance(name, str) and ACTION_RE.match(name) and isinstance(spec, dict):
-                merged[name] = spec
-    return merged
-
-
-def write_atomic(path, data, mode, encoding=None):
-    tmp = path + ".tmp." + uuid.uuid4().hex
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chown(tmp, 0, 0)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
-
-
-def write_manifest(manifest_path, manifest):
-    data = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    write_atomic(manifest_path, data, 0o644)
-
-
-def describe(project):
-    """只读 describe：输出归一化的登记表，不读脚本内容、不算哈希、不执行、不写审计。"""
-    if not PROJ_RE.match(project):
-        out({"ok": False, "error": "invalid project"}, 64)
-    _, manifest = load_manifest(project)
-    commands = {}
-    for name, spec in registry(manifest).items():
-        entry = {
-            "script": os.path.basename(str(spec.get("script") or "")),
-            "confirm": bool(spec.get("confirm", False)),
-            "run_as": "root" if (spec.get("run_as") or "service_user") == "root" else "service_user",
-            "timeout_sec": clamp_int(spec.get("timeout_sec"), 120, 1, 3600),
-        }
-        allowed = spec.get("allowed")
-        if isinstance(allowed, list) and allowed:
-            entry["allowed"] = [str(x) for x in allowed]
-        commands[name] = entry
+def challenge():
+    config = load_config_or_out()
+    try:
+        ensure_runtime_dir()
+    except SandboxError as exc:
+        out({"ok": False, "error": str(exc)}, exc.code)
+    now = time.time()
+    cleanup_nonces(now)
+    try:
+        pending = len([n for n in os.listdir(APPROVAL_RUNTIME_DIR) if n.endswith(".json")])
+    except OSError as exc:
+        out({"ok": False, "error": "cannot read approval runtime: " + str(exc)}, 78)
+    if pending >= MAX_PENDING_NONCES:
+        out({"ok": False, "error": "too many pending challenges"}, 75)
+    nonce = secrets.token_hex(32)
+    record = {
+        "host_id": config["host_id"],
+        "created": now,
+        "expires": now + NONCE_TTL_SEC,
+    }
+    path = os.path.join(APPROVAL_RUNTIME_DIR, nonce + ".json")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as exc:
+        out({"ok": False, "error": "cannot create challenge: " + str(exc)}, 78)
     out({
         "ok": True,
-        "project": project,
-        "service_user": manifest.get("service_user") or "",
-        "root": project_root(manifest),
-        "commands": commands,
+        "host_id": config["host_id"],
+        "nonce": nonce,
+        "expires_in_sec": NONCE_TTL_SEC,
     })
 
 
-def run_action(project, action, cap_arg, lines):
-    if not PROJ_RE.match(project) or not ACTION_RE.match(action):
-        out({"ok": False, "error": "invalid project or action"}, 64)
-    if cap_arg is not None and not ARG_RE.match(cap_arg):
-        out({"ok": False, "error": "invalid argument"}, 64)
+def canonical_approval(host_id, key_id, nonce, as_user, timeout_sec, command, justification):
+    cmd_hash = hashlib.sha256(command.encode("utf-8")).hexdigest()
+    just_hash = hashlib.sha256(justification.encode("utf-8")).hexdigest()
+    return (
+        "dsh-approval-v1\n"
+        "host_id=" + host_id + "\n"
+        "key_id=" + key_id + "\n"
+        "nonce=" + nonce + "\n"
+        "as=" + as_user + "\n"
+        "timeout_sec=" + str(timeout_sec) + "\n"
+        "command_sha256=" + cmd_hash + "\n"
+        "justification_sha256=" + just_hash + "\n"
+    )
 
-    _, manifest = load_manifest(project)
-    spec = registry(manifest).get(action)
-    if spec is None:
-        out({"ok": False, "error": "action not registered: " + action}, 65)
 
-    allowed = spec.get("allowed")
-    if isinstance(allowed, list):
-        allowed = [str(x) for x in allowed]
-        if cap_arg is None:
-            out({"ok": False, "error": "argument required for action: " + action}, 65)
-        if cap_arg not in allowed:
-            out({"ok": False, "error": "argument not allowed for action"}, 65)
-    elif cap_arg is not None:
-        out({"ok": False, "error": "action does not take an argument"}, 65)
+def verify_signature(key_id, canonical, signature_b64):
+    try:
+        key_path = approval_key_path(key_id)
+    except SandboxError as exc:
+        return False, str(exc)
+    try:
+        signature = base64.b64decode(signature_b64, validate=True)
+    except (binascii.Error, ValueError):
+        return False, "invalid signature encoding"
+    if not signature:
+        return False, "empty signature"
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise SandboxError("openssl not found", 69)
+    tmpdir = tempfile.mkdtemp(prefix="dsh-approval-")
+    try:
+        data_path = os.path.join(tmpdir, "payload.bin")
+        sig_path = os.path.join(tmpdir, "signature.bin")
+        with open(data_path, "wb") as f:
+            f.write(canonical.encode("utf-8"))
+        with open(sig_path, "wb") as f:
+            f.write(signature)
+        proc = subprocess.run(
+            [openssl, "dgst", "-sha256", "-verify", key_path, "-signature", sig_path, data_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+        )
+        if proc.returncode != 0:
+            return False, "signature verification failed"
+        return True, ""
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "signature verification failed"
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
-    project_dir = os.path.realpath(os.path.join(BASE, project))
-    script_rel = str(spec.get("script") or "")
-    script = os.path.realpath(os.path.join(project_dir, script_rel))
-    if not script_rel or not script.startswith(project_dir + os.sep) or not os.path.isfile(script):
-        out({"ok": False, "error": "invalid script path"}, 78)
 
-    st = os.stat(script)
-    if st.st_uid != 0:
-        out({"ok": False, "error": "script must be owned by root"}, 78)
-    if st.st_mode & 0o022:
-        out({"ok": False, "error": "script must not be group/world writable"}, 78)
-
-    h = hashlib.sha256(open(script, "rb").read()).hexdigest()
-    if h != str(spec.get("sha256") or "").lower():
-        out({"ok": False, "error": "script sha256 mismatch", "expected": spec.get("sha256"), "actual": h}, 78)
-
-    run_as_root = (spec.get("run_as") or "service_user") == "root"
-    root = project_root(manifest)
-    pw = None
-    service_user = manifest.get("service_user") or ""
-    if not run_as_root:
+def read_nonce(nonce, config, now):
+    path = os.path.join(APPROVAL_RUNTIME_DIR, nonce + ".json")
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None, "unknown or already used nonce"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return None, "invalid nonce record"
+    if record.get("host_id") != config["host_id"]:
+        return None, "nonce host mismatch"
+    if float(record.get("expires", 0)) <= now:
         try:
-            pw = pwd.getpwnam(service_user)
-        except KeyError:
-            out({"ok": False, "error": "service user not found: " + service_user}, 67)
-        if pw.pw_uid == 0:
-            out({"ok": False, "error": "service user must not be root"}, 77)
+            os.unlink(path)
+        except OSError:
+            pass
+        return None, "nonce expired"
+    return path, ""
 
-    env = {
-        "HOME": "/root" if run_as_root else pw.pw_dir,
-        "USER": "root" if run_as_root else service_user,
-        "LOGNAME": "root" if run_as_root else service_user,
-        "PATH": ENV_PATH,
-        "LANG": "C.UTF-8",
-        "DSH_PROJECT": project,
-        "DSH_PROJECT_ROOT": root,
-        "DSH_ACTION": action,
-    }
-    svc = manifest.get("service") or {}
-    for key, envname in (("port", "DSH_PORT"), ("health_path", "DSH_HEALTH"), ("start", "DSH_START"), ("stop", "DSH_STOP")):
-        if svc.get(key) is not None:
-            env[envname] = str(svc.get(key))
-    if lines is not None:
-        env["DSH_LINES"] = str(lines)
 
-    def drop():
-        os.chdir(root)
-        if run_as_root:
-            return
-        os.setgroups([])
-        os.setgid(pw.pw_gid)
-        os.setuid(pw.pw_uid)
-
-    argv = ["/bin/bash", script]
-    if lines is not None:
-        argv += ["--lines", str(lines)]
-    if cap_arg is not None:
-        argv += [cap_arg]
-    timeout = clamp_int(spec.get("timeout_sec"), 120, 1, 3600)
-    so, se, code, timed_out, duration = spawn_capture(argv, root, env, timeout, drop)
-
-    audit_id = uuid.uuid4().hex
-    audit({
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "audit_id": audit_id, "actor": os.environ.get("SUDO_USER", "unknown"),
-        "verb": "run", "project": project, "action": action,
-        "capability": action if cap_arg is not None else None, "cap_arg": cap_arg,
-        "run_as_root": run_as_root, "script": script, "sha256": h,
-        "exit": code, "timed_out": timed_out, "duration_ms": duration,
-        "truncated": len(so) > MAX_OUT or len(se) > MAX_OUT, "lines": lines,
-    })
-
-    out({
-        "ok": code == 0 and not timed_out,
-        "project": project, "action": action,
-        "exit": code, "timed_out": timed_out, "duration_ms": duration,
-        "truncated": len(so) > MAX_OUT or len(se) > MAX_OUT,
-        "stdout": redact(so[:MAX_OUT]), "stderr": redact(se[:MAX_OUT]),
-        "audit_id": audit_id,
-    }, 0 if code == 0 and not timed_out else (124 if timed_out else 1))
+def consume_nonce(path):
+    marker = path + ".used"
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(str(int(time.time())))
+    except OSError:
+        return False
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return True
 
 
 def spawn_capture(argv, cwd, env, timeout, preexec=None):
@@ -292,214 +314,145 @@ def spawn_capture(argv, cwd, env, timeout, preexec=None):
     return so.decode("utf-8", "replace"), se.decode("utf-8", "replace"), code, timed_out, duration
 
 
-def exec_root(project, payload):
-    if not PROJ_RE.match(project):
-        out({"ok": False, "error": "invalid project"}, 64)
+def write_action():
+    config = load_config_or_out()
+    payload = read_payload(config)
     command = payload.get("command")
+    as_user = payload.get("as")
+    justification = payload.get("justification")
+    nonce = payload.get("nonce")
+    key_id = payload.get("key_id")
+    signature = payload.get("signature")
+
     if not isinstance(command, str) or not command.strip():
-        out({"ok": False, "error": "empty command"}, 64)
-    if len(command) > MAX_EXEC_COMMAND:
-        out({"ok": False, "error": "command too long"}, 64)
-    justification = str(payload.get("justification") or "")[:200]
-    timeout = clamp_int(payload.get("timeout_sec"), 120, 1, EXEC_ROOT_MAX_SEC)
+        audit_denied(config, payload, "empty command", 64)
+    if len(command.encode("utf-8")) > MAX_COMMAND_BYTES:
+        audit_denied(config, payload, "command too long", 64)
+    if not isinstance(justification, str) or not justification.strip():
+        audit_denied(config, payload, "justification is required", 64)
+    if len(justification) > MAX_JUSTIFICATION:
+        audit_denied(config, payload, "justification too long", 64)
+    if not isinstance(as_user, str) or not USER_RE.match(as_user):
+        audit_denied(config, payload, "invalid execution identity", 64)
+    if as_user in ("dshagent", "dshreader"):
+        audit_denied(config, payload, "execution identity is reserved", 65)
+    if as_user not in (config.get("write_users") or []):
+        audit_denied(config, payload, "identity is not in write_users", 65)
+    if not isinstance(nonce, str) or not NONCE_RE.match(nonce):
+        audit_denied(config, payload, "invalid nonce", 64)
+    if not isinstance(key_id, str) or not KEY_ID_RE.match(key_id):
+        audit_denied(config, payload, "invalid approval key id", 64)
+    if not isinstance(signature, str) or not signature:
+        audit_denied(config, payload, "missing approval signature", 64)
+    try:
+        timeout_sec = int(payload.get("timeout_sec"))
+    except (TypeError, ValueError):
+        audit_denied(config, payload, "invalid timeout_sec", 64)
+    if timeout_sec < 1 or timeout_sec > int(config.get("write_timeout_sec") or 600):
+        audit_denied(config, payload, "timeout_sec out of range", 64)
 
-    _, manifest = load_manifest(project)
-    root = project_root(manifest)
+    try:
+        ensure_runtime_dir()
+    except SandboxError as exc:
+        out({"ok": False, "error": str(exc)}, exc.code)
+    now = time.time()
+    cleanup_nonces(now)
+    nonce_path, nonce_error = read_nonce(nonce, config, now)
+    if nonce_path is None:
+        audit_denied(config, payload, nonce_error, 77)
+
+    canonical = canonical_approval(
+        config["host_id"], key_id, nonce, as_user, timeout_sec, command, justification
+    )
+    try:
+        verified, reason = verify_signature(key_id, canonical, signature)
+    except SandboxError as exc:
+        out({"ok": False, "error": str(exc)}, exc.code)
+    if not verified:
+        audit_denied(config, payload, reason, 77)
+
+    if not consume_nonce(nonce_path):
+        audit_denied(config, payload, "nonce already used", 77)
+
+    try:
+        pw = pwd.getpwnam(as_user)
+    except KeyError:
+        audit_denied(config, payload, "execution user not found: " + as_user, 67)
+    run_as_root = pw.pw_uid == 0
+    if run_as_root and as_user != "root":
+        audit_denied(config, payload, "non-root name resolved to root", 77)
+
     env = {
-        "HOME": "/root", "USER": "root", "LOGNAME": "root",
-        "PATH": ENV_PATH, "LANG": "C.UTF-8",
-        "DSH_PROJECT": project, "DSH_PROJECT_ROOT": root,
+        "HOME": pw.pw_dir,
+        "USER": as_user,
+        "LOGNAME": as_user,
+        "PATH": ENV_PATH,
+        "LANG": "C.UTF-8",
+        "DSH_MODE": "write",
+        "DSH_AS": as_user,
+        "DSH_DEFAULT_CWD": DEFAULT_CWD,
+        "DSH_INCOMING": INCOMING_DIR,
     }
-    so, se, code, timed_out, duration = spawn_capture(["/bin/bash", "-c", command], root, env, timeout)
-    truncated = len(so) > MAX_OUT or len(se) > MAX_OUT
 
+    def drop():
+        if run_as_root:
+            return
+        os.initgroups(as_user, pw.pw_gid)
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+
+    so, se, code, timed_out, duration = spawn_capture(
+        ["/bin/bash", "-c", command], DEFAULT_CWD, env, timeout_sec, drop
+    )
+    truncated = len(so) > MAX_OUT or len(se) > MAX_OUT
     audit_id = uuid.uuid4().hex
     audit({
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "audit_id": audit_id, "actor": os.environ.get("SUDO_USER", "unknown"),
-        "verb": "exec-root", "elevated": True, "project": project,
-        "command": redact(command)[:512], "justification": justification,
-        "exit": code, "timed_out": timed_out, "duration_ms": duration, "truncated": truncated,
+        "ts": timestamp(),
+        "audit_id": audit_id,
+        "actor": actor(),
+        "verb": "write",
+        "host_id": config["host_id"],
+        "key_id": key_id,
+        "as": as_user,
+        "elevated": run_as_root,
+        "command": redact(command)[:512],
+        "justification": redact(justification)[:200],
+        "exit": code,
+        "timed_out": timed_out,
+        "duration_ms": duration,
+        "truncated": truncated,
     })
     out({
-        "ok": code == 0 and not timed_out, "elevated": True, "project": project,
-        "exit": code, "timed_out": timed_out, "duration_ms": duration, "truncated": truncated,
-        "stdout": redact(so[:MAX_OUT]), "stderr": redact(se[:MAX_OUT]),
+        "ok": code == 0 and not timed_out,
+        "host_id": config["host_id"],
+        "as": as_user,
+        "exit": code,
+        "timed_out": timed_out,
+        "duration_ms": duration,
+        "truncated": truncated,
+        "stdout": redact(so[:MAX_OUT]),
+        "stderr": redact(se[:MAX_OUT]),
         "audit_id": audit_id,
     }, 0 if code == 0 and not timed_out else (124 if timed_out else 1))
-
-
-def admin_register(project, payload):
-    name = str(payload.get("name") or "")
-    if not ACTION_RE.match(name):
-        out({"ok": False, "error": "invalid action name"}, 64)
-    expect = str(payload.get("expect_sha256") or "").lower()
-    if not SHA_RE.match(expect):
-        out({"ok": False, "error": "invalid expect_sha256"}, 64)
-    run_as = str(payload.get("run_as") or "service_user")
-    if run_as not in ("root", "service_user"):
-        out({"ok": False, "error": "run_as must be root or service_user"}, 64)
-    allowed_raw = payload.get("allowed") or []
-    if not isinstance(allowed_raw, list):
-        out({"ok": False, "error": "allowed must be a list"}, 64)
-    allowed = [str(x) for x in allowed_raw]
-    if any(not ARG_RE.match(x) for x in allowed):
-        out({"ok": False, "error": "invalid allowed argument"}, 64)
-    timeout = clamp_int(payload.get("timeout_sec"), 120, 1, 3600)
-    confirm = bool(payload.get("confirm", False))
-
-    manifest_path, manifest = load_manifest(project)
-    root = project_root(manifest)
-    source = payload.get("source")
-    if not isinstance(source, str) or not source:
-        out({"ok": False, "error": "missing source"}, 64)
-    src = os.path.realpath(source if source.startswith("/") else os.path.join(root, source))
-    if not src.startswith(root + os.sep):
-        out({"ok": False, "error": "source outside project root"}, 65)
-    if not os.path.isfile(src):
-        out({"ok": False, "error": "source not found"}, 66)
-    if os.path.getsize(src) > MAX_SOURCE:
-        out({"ok": False, "error": "source too large"}, 64)
-
-    data = open(src, "rb").read()
-    actual = hashlib.sha256(data).hexdigest()
-    if actual != expect:
-        out({"ok": False, "error": "source sha256 changed since approval", "expected": expect, "actual": actual}, 78)
-
-    project_dir = os.path.realpath(os.path.join(BASE, project))
-    target = os.path.join(project_dir, name + ".sh")
-    write_atomic(target, data, 0o755)
-
-    entry = {
-        "script": name + ".sh",
-        "sha256": actual,
-        "timeout_sec": timeout,
-        "run_as": run_as,
-        "confirm": confirm,
-    }
-    if allowed:
-        entry["allowed"] = allowed
-    actions = manifest.get("actions")
-    if not isinstance(actions, dict):
-        actions = {}
-        manifest["actions"] = actions
-    actions[name] = entry
-    caps = manifest.get("capabilities")
-    if isinstance(caps, dict):
-        caps.pop(name, None)
-    write_manifest(manifest_path, manifest)
-
-    audit_id = uuid.uuid4().hex
-    audit({
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "audit_id": audit_id, "actor": os.environ.get("SUDO_USER", "unknown"),
-        "verb": "admin-register", "project": project, "name": name, "sha256": actual,
-        "run_as": run_as, "source": src, "script": target,
-        "elevated": run_as == "root", "justification": str(payload.get("justification") or "")[:200],
-    })
-    out({
-        "ok": True, "verb": "register", "project": project, "name": name,
-        "sha256": actual, "script": target, "run_as": run_as, "audit_id": audit_id,
-    })
-
-
-def admin_remove(project, payload):
-    name = str(payload.get("name") or "")
-    if not ACTION_RE.match(name):
-        out({"ok": False, "error": "invalid action name"}, 64)
-    manifest_path, manifest = load_manifest(project)
-    spec = registry(manifest).get(name)
-    if spec is None:
-        out({"ok": False, "error": "action not registered: " + name}, 65)
-
-    project_dir = os.path.realpath(os.path.join(BASE, project))
-    removed_script = None
-    script_rel = str(spec.get("script") or "")
-    if script_rel:
-        script = os.path.realpath(os.path.join(project_dir, script_rel))
-        if script.startswith(project_dir + os.sep) and os.path.isfile(script) and os.stat(script).st_uid == 0:
-            os.unlink(script)
-            removed_script = script
-
-    for section in ("actions", "capabilities"):
-        group = manifest.get(section)
-        if isinstance(group, dict):
-            group.pop(name, None)
-    write_manifest(manifest_path, manifest)
-
-    audit_id = uuid.uuid4().hex
-    audit({
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "audit_id": audit_id, "actor": os.environ.get("SUDO_USER", "unknown"),
-        "verb": "admin-remove", "project": project, "name": name,
-        "script": removed_script, "justification": str(payload.get("justification") or "")[:200],
-    })
-    out({"ok": True, "verb": "remove", "project": project, "name": name, "script": removed_script, "audit_id": audit_id})
 
 
 def main():
     if os.geteuid() != 0:
         out({"ok": False, "error": "dsh-run must run as root (use sudo)"}, 77)
-
     args = sys.argv[1:]
     if not args:
-        out({"ok": False, "error": "usage: dsh-run <project> <action> | --describe | --exec-root | --admin"}, 64)
-
-    if args[0] == "--describe":
-        if len(args) < 2:
-            out({"ok": False, "error": "usage: dsh-run --describe <project>"}, 64)
-        describe(args[1])
+        out({"ok": False, "error": "usage: dsh-run --challenge | --write"}, 64)
+    if args[0] == "--challenge":
+        if len(args) != 1:
+            out({"ok": False, "error": "usage: dsh-run --challenge"}, 64)
+        challenge()
         return
-
-    if args[0] == "--exec-root":
-        if len(args) < 2:
-            out({"ok": False, "error": "usage: dsh-run --exec-root <project>"}, 64)
-        exec_root(args[1], read_payload())
+    if args[0] == "--write":
+        if len(args) != 1:
+            out({"ok": False, "error": "usage: dsh-run --write"}, 64)
+        write_action()
         return
-
-    if args[0] == "--admin":
-        if len(args) < 3:
-            out({"ok": False, "error": "usage: dsh-run --admin <register|remove> <project>"}, 64)
-        verb = args[1]
-        if verb == "register":
-            admin_register(args[2], read_payload())
-        elif verb == "remove":
-            admin_remove(args[2], read_payload())
-        else:
-            out({"ok": False, "error": "unknown admin verb"}, 64)
-        return
-
-    if args[0] == "--cap":
-        if len(args) < 4:
-            out({"ok": False, "error": "usage: dsh-run --cap <project> <action> <arg>"}, 64)
-        run_action(args[1], args[2], args[3], None)
-        return
-
-    if len(args) < 2:
-        out({"ok": False, "error": "usage: dsh-run <project> <action> [--arg X] [--lines N]"}, 64)
-    project, action = args[0], args[1]
-    if not PROJ_RE.match(project) or not ACTION_RE.match(action):
-        out({"ok": False, "error": "invalid project or action"}, 64)
-
-    cap_arg = None
-    lines = None
-    rest = args[2:]
-    i = 0
-    while i < len(rest):
-        flag = rest[i]
-        if i + 1 >= len(rest) or flag not in ("--arg", "--lines"):
-            out({"ok": False, "error": "invalid option"}, 64)
-        value = rest[i + 1]
-        if flag == "--arg":
-            if not ARG_RE.match(value):
-                out({"ok": False, "error": "invalid --arg"}, 64)
-            cap_arg = value
-        else:
-            if not value.isdigit() or not (1 <= int(value) <= 1000):
-                out({"ok": False, "error": "invalid --lines"}, 64)
-            lines = int(value)
-        i += 2
-    run_action(project, action, cap_arg, lines)
+    out({"ok": False, "error": "unknown dsh-run command"}, 64)
 
 
 if __name__ == "__main__":
