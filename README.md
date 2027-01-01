@@ -17,7 +17,7 @@
 ```sh
 npm test
 npm pack
-dsh plugin add ./dsh-ssh-hardops-0.3.2-beta.2.tgz
+dsh plugin add ./dsh-ssh-hardops-0.3.3-beta.1.tgz
 ```
 
 插件通过 `cordis.patch.yml` 注册到 DSH。服务端组件位于 `server/`，安装入口为 `server/install.sh`；主机 SSH 密钥用 `server/add-key.sh` 登记，审批公钥用 `server/add-approval-key.sh` 安装。详细步骤见 [配置与使用](docs/配置与使用.md)。

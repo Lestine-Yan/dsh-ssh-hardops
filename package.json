@@ -1,6 +1,6 @@
 {
   "name": "dsh-ssh-hardops",
-  "version": "0.3.2-beta.2",
+  "version": "0.3.3-beta.1",
   "description": "Host-level read-only SSH ops for DeepSeek Harness: signed approval write channel, staged uploads, audited.",
   "license": "MIT",
   "author": "Lestine Yan",
